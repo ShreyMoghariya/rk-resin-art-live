@@ -49,9 +49,9 @@
 }
 
 [data-theme="dark"] body { background: var(--bg); }
-[data-theme="dark"] .header { background: var(--white); border-bottom: 2px solid var(--border); }
-[data-theme="dark"] .announce-bar { background: #000000; color: #ffffff; border-bottom: 1px solid var(--border); }
-[data-theme="dark"] .site-nav { background: var(--white); border-top: 1px solid var(--border); }
+[data-theme="dark"] .header { background: var(--white); border-bottom: 1px solid var(--border); }
+[data-theme="dark"] .announce-bar { background: #000000; color: #ffffff; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); }
+[data-theme="dark"] .site-nav { background: #000000; border-top: none; border-bottom: 1px solid var(--border); }
 [data-theme="dark"] .banner-section, [data-theme="dark"] .banner-dots { background: var(--bg); }
 [data-theme="dark"] .cart-drawer { background: var(--white); }
 [data-theme="dark"] .product-modal,
@@ -118,23 +118,27 @@ img { max-width: 100%; }
 button { cursor: pointer; font-family: inherit; }
 input, select, textarea { font-family: inherit; }
 
-/* ─── Announce Bar ──────────────────────────────────────── */
+/* ─── Announce Bar (Above Banner, Right-to-Left Marquee) ──── */
 .announce-bar {
   width: 100%; overflow: hidden; white-space: nowrap;
-  background: #000000;
-  color: #ffffff; padding: 10px 0; position: relative;
+  background: #0a0a0a;
+  color: rgba(255, 255, 255, 0.92); padding: 7px 0; position: relative;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
   border-bottom: 1px solid rgba(255, 255, 255, 0.14);
-  font-weight: 700;
-  letter-spacing: 0.03em;
-  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.05);
+  font-size: 0.78rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
 }
 .announce-track {
   display: inline-block; padding-left: 100%;
-  animation: marqueeMove 30s linear infinite;
+  animation: marqueeMove 24s linear infinite;
+  animation-delay: -6s;
+  will-change: transform;
 }
+.announce-bar:hover .announce-track { animation-play-state: paused; }
 @keyframes marqueeMove { 0% { transform: translateX(0); } 100% { transform: translateX(-100%); } }
 
-/* ─── Sticky Top Wrapper (announce bar + header) ───────── */
+/* ─── Sticky Top Wrapper (black nav + header) ─────────── */
 .sticky-top-wrapper {
   position: sticky;
   top: 0;
@@ -218,20 +222,22 @@ input, select, textarea { font-family: inherit; }
 }
 .user-avatar-btn:hover { background: var(--pd); transform: translateY(-1px); }
 
-/* ─── Navigation ────────────────────────────────────────── */
-.site-nav { border-top: 1px solid var(--border); padding: 0 2rem; }
-.nav-row { display: flex; flex-wrap: wrap; gap: 0; border-bottom: 1px solid var(--border); }
-.nav-row:last-child { border-bottom: none; }
+/* ─── Navigation (Gentle Single-Row Top Black Bar) ──────── */
+.site-nav { background: #0a0a0a; color: #ffffff; border-top: none; border-bottom: 1px solid rgba(255, 255, 255, 0.08); padding: 7px 2rem; }
+.site-nav-inner { max-width: 1440px; margin: 0 auto; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 4px 6px; }
+.nav-row { display: contents; }
 .nav-link {
-  padding: 8px 14px; font-size: 0.82rem; font-weight: 600;
-  color: var(--muted); cursor: pointer; text-decoration: none;
-  border-bottom: 2.5px solid transparent; white-space: nowrap;
-  transition: color 0.2s, border-color 0.2s;
-  display: inline-block; background: none; border-top: none; border-left: none; border-right: none;
+  padding: 6px 12px; font-family: 'Plus Jakarta Sans', 'Outfit', sans-serif;
+  font-size: 0.78rem; font-weight: 500; letter-spacing: 0.015em;
+  color: rgba(255, 255, 255, 0.74); cursor: pointer; text-decoration: none;
+  border: 1px solid transparent; border-radius: 999px; white-space: nowrap;
+  transition: background 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+  display: inline-flex; align-items: center; background: transparent;
 }
-.nav-link:hover, .nav-link.active { color: var(--p); border-bottom-color: var(--p); }
-.nav-link.featured { color: var(--red); font-weight: 700; }
-.nav-link.featured:hover { color: #a33; border-bottom-color: #a33; }
+.nav-link:hover { color: #ffffff; background: rgba(255, 255, 255, 0.1); }
+.nav-link.active { color: #ffffff; background: rgba(255, 255, 255, 0.16); border-color: rgba(255, 255, 255, 0.24); font-weight: 600; }
+.nav-link.featured { color: #ffffff; font-weight: 600; }
+.nav-link.featured:hover, .nav-link.featured.active { color: #ffffff; background: rgba(255, 255, 255, 0.16); border-color: rgba(255, 255, 255, 0.24); }
 
 /* Mobile nav toggle */
 .nav-hamburger {
@@ -4154,7 +4160,7 @@ html,
 body {
   width: 100%;
   max-width: 100%;
-  overflow-x: hidden;
+  overflow-x: clip;
 }
 
 .header-inner,
@@ -4780,6 +4786,8 @@ body.admin-page-active .admin-panel {
 /* ─── Product Card Detail Active State (Header Hidden, Frameless Back) ─── */
 body.product-page-active .sticky-top-wrapper,
 body.product-page-active #stickyTopWrapper,
+body.product-page-active .site-nav,
+body.product-page-active #siteNav,
 body.product-page-active .header,
 body.product-page-active #siteHeader,
 body.product-page-active .announce-bar,
@@ -5368,8 +5376,9 @@ body {
 }
 
 .announce-bar {
-  background: #000000;
-  color: #ffffff;
+  background: #0a0a0a;
+  color: rgba(255, 255, 255, 0.92);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
   border-bottom: 1px solid rgba(255, 255, 255, 0.14);
 }
 
@@ -5459,26 +5468,37 @@ body {
 }
 
 .site-nav {
-  padding: 0 2rem;
-  background: #ffffff;
+  padding: 7px 2rem;
+  background: #0a0a0a;
+  border-top: none;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.site-nav-inner {
+  max-width: 1440px;
+  margin: 0 auto;
 }
 
 .nav-row {
-  max-width: 1440px;
-  margin: 0 auto;
-  border-bottom-color: rgba(226, 232, 240, 0.8);
+  display: contents;
 }
 
 .nav-link {
-  padding: 10px 15px;
-  font-weight: 800;
-  color: var(--muted);
+  padding: 6px 12px;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.74);
 }
 
-.nav-link:hover,
+.nav-link:hover {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.1);
+}
+
 .nav-link.active {
-  color: var(--p);
-  border-bottom-color: var(--p);
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.24);
+  font-weight: 600;
 }
 
 .banner-section {
@@ -5735,10 +5755,13 @@ body {
 }
 
 [data-theme="dark"] .header,
-[data-theme="dark"] .site-nav,
 [data-theme="dark"] .shop-toolbar,
 [data-theme="dark"] .collection-card {
   background: var(--card);
+}
+
+[data-theme="dark"] .site-nav {
+  background: #000000;
 }
 
 [data-theme="dark"] .prod-card {

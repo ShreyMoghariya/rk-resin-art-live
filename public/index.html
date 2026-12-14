@@ -25,7 +25,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;500;600;700;800;900&family=Outfit:wght@300;400;500;600;700;800;900&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=Inter:wght@300;400;500;600;700&family=Playfair+Display:ital,wght@0,700;1,600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/css/style.css?v=20261214_simple_footer">
+  <link rel="stylesheet" href="/css/style.css?v=20261214_gentle_nav">
   <!-- jsPDF for invoice generation -->
   <script src="https://unpkg.com/jspdf@2.5.1/dist/jspdf.umd.min.js"></script>
   <!-- heic-to for modern iPhone HEIC image conversion -->
@@ -33,16 +33,16 @@
 </head>
 <body>
 
-<!-- STICKY TOP WRAPPER: announce bar + header stick together -->
+<!-- STICKY TOP WRAPPER: black top navigation + header stick together -->
 <div class="sticky-top-wrapper" id="stickyTopWrapper">
-<!-- ANNOUNCE BAR -->
-<div class="announce-bar" id="announceBar">
-  <div class="announce-track">
-    <span id="announceText">
-      💎 Premium UV Resin @ ₹349 | Only ₹699/Set 🔥 | 🚚 Free Shipping Above ₹999
-    </span>
-  </div>
-</div>
+  <!-- TOP BLACK NAVIGATION BAR -->
+  <nav class="site-nav" id="siteNav" aria-label="Main navigation">
+    <div class="site-nav-inner">
+      <div class="nav-row" id="navRow1"></div>
+      <div class="nav-row" id="navRow2"></div>
+      <div class="nav-row" id="navRow3"></div>
+    </div>
+  </nav>
 
   <!-- HEADER -->
   <header class="header" id="siteHeader">
@@ -87,15 +87,17 @@
         </button>
       </div>
     </div>
-
-    <!-- NAV ROWS -->
-    <nav class="site-nav">
-      <div class="nav-row" id="navRow1"></div>
-      <div class="nav-row" id="navRow2"></div>
-      <div class="nav-row" id="navRow3"></div>
-    </nav>
   </header>
 </div><!-- /sticky-top-wrapper -->
+
+  <!-- ANNOUNCE BAR (Right above banner, scrolling right-to-left) -->
+  <div class="announce-bar" id="announceBar">
+    <div class="announce-track">
+      <span id="announceText">
+        💎 Premium UV Resin @ ₹349 | Only ₹699/Set 🔥 | 🚚 Free Shipping Above ₹999
+      </span>
+    </div>
+  </div>
 
   <!-- BANNER SLIDER -->
   <section class="banner-section" id="bannerSection">
@@ -2269,6 +2271,6 @@
   <script src="/js/cart.js?v=20260926_mobile_nav"></script>
   <script src="/js/wishlist.js?v=20260926_mobile_nav"></script>
   <script src="/js/admin.js?v=20260926_mobile_nav"></script>
-  <script src="/js/app.js?v=20261202_footer_redesign"></script>
+  <script src="/js/app.js?v=20261214_gentle_nav"></script>
 </body>
 </html>

@@ -1513,7 +1513,10 @@ const App = {
   async loadSettings() {
     try {
       const s = await API.getSettings();
-      document.getElementById('announceText').textContent = s.announce;
+      const announceEl = document.getElementById('announceText');
+      if (announceEl && typeof s.announce === 'string' && s.announce.trim()) {
+        announceEl.textContent = s.announce.trim();
+      }
       
       // Update cart enabled state site-wide
       const cartEnabled = s.cartEnabled !== false;
@@ -1895,7 +1898,23 @@ const App = {
   // ── Navigation ────────────────────────────────────────────
   async loadNav() {
     try {
-      const links = await API.getNav();
+      let links = await API.getNav();
+      if (!Array.isArray(links) || links.length === 0) {
+        links = [
+          { row: 1, label: 'Home' },
+          { row: 1, label: 'Resin' },
+          { row: 1, label: 'New Arrival' },
+          { row: 1, label: 'Moulds' },
+          { row: 2, label: 'Pigments' },
+          { row: 2, label: 'Glitters' },
+          { row: 2, label: 'Dry Flowers' },
+          { row: 2, label: 'Stands' },
+          { row: 2, label: 'Stones' },
+          { row: 3, label: 'All Products' },
+          { row: 3, label: 'WhatsApp Community' },
+          { row: 3, label: 'Contact Us' }
+        ];
+      }
       
       // 1. Populate desktop rows
       [1, 2, 3].forEach(row => {
@@ -1968,7 +1987,12 @@ const App = {
             return;
           }
           const resolved = this.resolveCategoryName(label);
+          this.state.activeNavLabel = label;
           this.filterByCategory(resolved);
+          if (label && label.trim().toLowerCase() === 'all products') {
+            const shopEl = document.getElementById('shopMain');
+            if (shopEl) shopEl.scrollIntoView({ behavior: 'smooth' });
+          }
         };
       });
 
@@ -2011,10 +2035,20 @@ const App = {
 
   syncNavbarActiveState() {
     const activeCat = this.state.activeCategory;
+    const preferredAll = this.state.activeNavLabel === 'All Products' ? 'all products' : 'home';
     document.querySelectorAll('.site-nav .nav-link, .mobile-nav-drawer .mn-link').forEach(a => {
-      const label = a.dataset.cat;
+      const label = a.dataset.cat || '';
+      const lbl = label.trim().toLowerCase();
       const linkCat = this.resolveCategoryName(label);
-      a.classList.toggle('active', linkCat === activeCat);
+      if (linkCat !== activeCat) {
+        a.classList.remove('active');
+        return;
+      }
+      if (activeCat === 'All' && (lbl === 'home' || lbl === 'all products')) {
+        a.classList.toggle('active', lbl === preferredAll);
+        return;
+      }
+      a.classList.add('active');
     });
   },
 
