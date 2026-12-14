@@ -344,16 +344,6 @@ const App = {
   },
 
   updateFooterStoreMeta() {
-    const shipEl = document.getElementById('footerFreeShippingText');
-    if (shipEl) {
-      const threshold = Number(this.state.shippingThreshold);
-      if (!isNaN(threshold) && threshold <= 0) {
-        shipEl.textContent = 'Free Pan-India Shipping';
-      } else if (!isNaN(threshold) && threshold > 0) {
-        shipEl.textContent = `Free Shipping Above ₹${threshold.toLocaleString('en-IN')}`;
-      }
-    }
-
     const cardBadge = document.getElementById('footerCardPayBadge');
     if (cardBadge) {
       cardBadge.style.display = this.state.razorpayEnabled === false ? 'none' : '';
