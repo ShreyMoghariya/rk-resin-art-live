@@ -4,7 +4,8 @@
     "upiEnabled": true,
     "upiId": "rinkupatel3495@okaxis",
     "upiPayeeName": "RINKU PATEL",
-    "upiQrImageUrl": "/upi-rinku-patel.jpeg"
+    "upiQrImageUrl": "/upi-rinku-patel.jpeg",
+    "jwtSecret": "0eab74cd95b30cbeabbac3d4af0d9eb5f971afa0412ed79c3f434c1b83e58589"
   },
   "banners": [],
   "navLinks": [],

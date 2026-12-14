@@ -111,7 +111,6 @@ if (process.env.RENDER) {
 }
 
 const PORT = process.env.PORT || 3000;
-const JWT_SECRET = process.env.JWT_SECRET || 'rk-resin-art-secret-2024';
 const PERSISTENT_DIR = process.env.PERSISTENT_DISK_PATH || path.join(__dirname, 'data');
 const VISITOR_LOGS_PATH = path.join(PERSISTENT_DIR, 'visitor_logs.json');
 if (!fs.existsSync(PERSISTENT_DIR)) {
@@ -127,6 +126,30 @@ if (!fs.existsSync(UPLOAD_DIR)) {
 if (!fs.existsSync(DB_BACKUP_DIR)) {
   fs.mkdirSync(DB_BACKUP_DIR, { recursive: true });
 }
+
+let cachedJwtSecret = null;
+function getJwtSecret() {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET !== 'rk-resin-art-secret-2024') {
+    return process.env.JWT_SECRET;
+  }
+  if (cachedJwtSecret) return cachedJwtSecret;
+  try {
+    if (typeof readDB === 'function') {
+      const db = readDB();
+      if (db) {
+        db.settings = db.settings || {};
+        if (!db.settings.jwtSecret) {
+          db.settings.jwtSecret = crypto.randomBytes(32).toString('hex');
+          if (typeof writeDB === 'function') writeDB(db);
+        }
+        cachedJwtSecret = db.settings.jwtSecret;
+        return cachedJwtSecret;
+      }
+    }
+  } catch (e) {}
+  return process.env.JWT_SECRET || 'rk-resin-art-secret-2024';
+}
+const JWT_SECRET = getJwtSecret();
 
 // Initialize Razorpay SDK helper dynamically
 function getRazorpayClient() {
@@ -2095,8 +2118,8 @@ function validatePromoCode(code, subtotal) {
     discount = Number(coupon.value);
   }
 
-  // Cap discount to subtotal
-  discount = Math.min(discount, subtotal);
+  // Cap discount to subtotal and prevent negative numbers
+  discount = Math.max(0, Math.min(discount, subtotal));
 
   return {
     valid: true,
@@ -2130,7 +2153,7 @@ function requireAdmin(req, res, next) {
   if (!token) return res.status(401).json({ error: 'No token provided' });
 
   try {
-    const decoded = jwt.verify(token, JWT_SECRET);
+    const decoded = jwt.verify(token, getJwtSecret());
     if (decoded.role !== 'admin') return res.status(403).json({ error: 'Forbidden' });
     next();
   } catch (err) {
@@ -2145,7 +2168,7 @@ function getUserFromRequest(req) {
   if (parts.length !== 2 || parts[0] !== 'Bearer') return null;
 
   try {
-    const decoded = jwt.verify(parts[1], JWT_SECRET);
+    const decoded = jwt.verify(parts[1], getJwtSecret());
     if (decoded.role !== 'user' && decoded.role !== 'admin') return null;
     return decoded;
   } catch {
@@ -2452,7 +2475,7 @@ app.post('/api/admin/login', authLimiter, async (req, res) => {
   });
   writeDB(db);
 
-  const token = jwt.sign({ role: 'admin' }, JWT_SECRET, { expiresIn: '8h' });
+  const token = jwt.sign({ role: 'admin' }, getJwtSecret(), { expiresIn: '8h' });
   res.json({ token, success: true });
 });
 
@@ -2524,7 +2547,7 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
   db.users.push(user);
   writeDB(db);
 
-  const token = jwt.sign({ role: 'user', userId: user.id }, JWT_SECRET, { expiresIn: '30d' });
+  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { expiresIn: '30d' });
   res.json({ token, user: publicUser(user) });
 });
 
@@ -2594,7 +2617,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
   }
   writeDB(db);
 
-  const token = jwt.sign({ role: 'user', userId: user.id }, JWT_SECRET, { expiresIn: '30d' });
+  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { expiresIn: '30d' });
   res.json({ token, user: publicUser(db.users[idx] || user) });
 });
 
@@ -2916,7 +2939,7 @@ app.post('/api/auth/reset-password-otp', authLimiter, async (req, res) => {
   writeDB(db);
 
   // Generate JWT token so user is automatically logged in!
-  const token = jwt.sign({ role: 'user', userId: user.id }, JWT_SECRET, { expiresIn: '30d' });
+  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { expiresIn: '30d' });
   res.json({ token, user: publicUser(db.users[idx]), message: 'Password reset & logged in successfully!' });
 });
 

@@ -175,8 +175,6 @@ const App = {
     ]);
     this.loadProducts();
     this.bindSearch();
-    this.bindFooter();
-    this.bindMobileNav();
     Auth.init();
     if (typeof Cart !== 'undefined') {
       Cart.syncWithServer();
@@ -313,19 +311,64 @@ const App = {
     });
   },
 
-  // ── Footer Interactions ──────────────────────────────────
-  bindFooter() {
-    // 1. Footer Category / Collection Click Handlers
+  // ── Footer Interactions & Dynamic Hydration ─────────────
+  bindFooterCollections() {
     document.querySelectorAll('[data-footer-cat]').forEach(btn => {
       btn.onclick = (e) => {
         e.preventDefault();
-        const cat = btn.dataset.footerCat;
-        if (cat) {
-          window.location.hash = `#collection/${encodeURIComponent(cat)}`;
-          window.scrollTo({ top: 0, behavior: 'smooth' });
+        const raw = btn.dataset.footerCat;
+        const resolved = this.resolveCategoryName(raw);
+        this.filterByCategory(resolved);
+        if (resolved === 'All' || resolved === 'New Arrival') {
+          const shopMain = document.getElementById('shopMain');
+          if (shopMain) shopMain.scrollIntoView({ behavior: 'smooth', block: 'start' });
         }
       };
     });
+  },
+
+  renderFooterCollections(cats = []) {
+    const list = document.getElementById('footerCollectionsList');
+    if (!list || !Array.isArray(cats) || cats.length === 0) return;
+
+    const topCats = cats.slice(0, 6);
+    const itemsHtml = [
+      `<button type="button" class="footer-link" data-footer-cat="All">All Products</button>`,
+      `<button type="button" class="footer-link" data-footer-cat="New Arrival">New Arrivals</button>`,
+      ...topCats.map(c =>
+        `<button type="button" class="footer-link" data-footer-cat="${escapeHtml(c.name)}">${escapeHtml(c.name)}</button>`
+      )
+    ];
+    list.innerHTML = itemsHtml.join('');
+    this.bindFooterCollections();
+  },
+
+  updateFooterStoreMeta() {
+    const shipEl = document.getElementById('footerFreeShippingText');
+    if (shipEl) {
+      const threshold = Number(this.state.shippingThreshold);
+      if (!isNaN(threshold) && threshold <= 0) {
+        shipEl.textContent = 'Free Pan-India Shipping';
+      } else if (!isNaN(threshold) && threshold > 0) {
+        shipEl.textContent = `Free Shipping Above ₹${threshold.toLocaleString('en-IN')}`;
+      }
+    }
+
+    const cardBadge = document.getElementById('footerCardPayBadge');
+    if (cardBadge) {
+      cardBadge.style.display = this.state.razorpayEnabled === false ? 'none' : '';
+    }
+
+    const payBar = document.querySelector('.footer-payments-bar');
+    const payGroup = payBar ? payBar.querySelector('.footer-pay-group') : null;
+    if (payGroup) {
+      payGroup.style.display = this.state.cartEnabled === false ? 'none' : '';
+    }
+  },
+
+  bindFooter() {
+    // 1. Footer Category / Collection Click Handlers
+    this.bindFooterCollections();
 
     // 2. Footer Policy Buttons
     document.querySelectorAll('.footer-link.policy-btn, .policy-link').forEach(btn => {
@@ -337,6 +380,41 @@ const App = {
         }
       };
     });
+
+    // 3. Footer Quick Store Actions
+    const fAcc = document.getElementById('footerAccountBtn');
+    if (fAcc) fAcc.onclick = () => Auth.open();
+
+    const fWish = document.getElementById('footerWishlistBtn');
+    if (fWish && typeof Wishlist !== 'undefined') fWish.onclick = () => Wishlist.openDrawer();
+
+    const fCart = document.getElementById('footerCartBtn');
+    if (fCart && typeof Cart !== 'undefined') fCart.onclick = () => Cart.openDrawer();
+
+    const fSearch = document.getElementById('footerSearchBtn');
+    if (fSearch) {
+      fSearch.onclick = () => {
+        if (document.body.classList.contains('product-page-active')) {
+          sessionStorage.removeItem('rk_nav_state');
+          if (window.location.hash !== '') {
+            history.pushState('', document.title, window.location.pathname + window.location.search);
+          }
+          this.showHomePage(true);
+        }
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+        setTimeout(() => {
+          const si = document.getElementById('searchInput');
+          if (si) si.focus();
+        }, 320);
+      };
+    }
+
+    const fTop = document.getElementById('footerBackToTop');
+    if (fTop) {
+      fTop.onclick = () => window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    this.updateFooterStoreMeta();
   },
 
   // ── Mobile Navigation Drawer ─────────────────────────────
@@ -1471,6 +1549,7 @@ const App = {
         renderDynamicTerms(s);
       }
 
+      this.updateFooterStoreMeta();
       this.resetPaymentSelector();
     } catch {}
   },
@@ -1956,6 +2035,7 @@ const App = {
       this.state.categories = cats;
       this.renderCatFilters(cats);
       this.renderCollections(cats); // render collections grid
+      this.renderFooterCollections(cats);
     } catch {}
   },
 
@@ -2051,6 +2131,28 @@ const App = {
 
   filterByCategory(name) {
     if (name === 'All' || name === 'New Arrival') {
+      sessionStorage.removeItem('rk_nav_state');
+      if (window.location.hash !== '') {
+        history.pushState('', document.title, window.location.pathname + window.location.search);
+      }
+      document.body.classList.remove('product-page-active');
+      const banner = document.getElementById('bannerSection');
+      const colls  = document.getElementById('collectionsSection');
+      const header = document.getElementById('collectionPageHeader');
+      const prodPage = document.getElementById('productPageSection');
+      const shopMain = document.getElementById('shopMain');
+      const stickyTop = document.getElementById('stickyTopWrapper');
+      const siteHeader = document.getElementById('siteHeader');
+      const announceBar = document.getElementById('announceBar');
+      if (banner) banner.style.display = '';
+      if (colls) colls.style.display = '';
+      if (header) header.style.display = 'none';
+      if (prodPage) prodPage.style.display = 'none';
+      if (shopMain) shopMain.style.display = '';
+      if (stickyTop) stickyTop.style.display = '';
+      if (siteHeader) siteHeader.style.display = '';
+      if (announceBar) announceBar.style.display = '';
+
       this.state.activeCategory = name;
       this.state.searchQuery = '';
       this.state.page = 1;
@@ -2059,16 +2161,12 @@ const App = {
       
       const heading = document.getElementById('shopHeading');
       if (heading) {
-        if (name === 'All') heading.textContent = 'All Products';
-        else heading.textContent = 'New Arrivals';
+        heading.textContent = name === 'All' ? 'All Products' : 'New Arrivals';
       }
       
       this.renderCatFilters(this.state.categories);
       this.syncNavbarActiveState();
       this.loadProducts();
-      if (window.location.hash !== '') {
-        window.location.hash = '';
-      }
       return;
     }
 
@@ -2974,19 +3072,6 @@ const App = {
         this.loadProducts();
       };
     }
-  },
-
-  bindFooter() {
-    document.querySelectorAll('[data-footer-cat]').forEach(btn => {
-      btn.onclick = () => {
-        const resolved = this.resolveCategoryName(btn.dataset.footerCat);
-        this.filterByCategory(resolved);
-      };
-    });
-    const fCart = document.getElementById('footerCartBtn');
-    if (fCart) fCart.onclick = () => Cart.openDrawer();
-    const fAcc = document.getElementById('footerAccountBtn');
-    if (fAcc) fAcc.onclick = () => Auth.open();
   }
 };
 
