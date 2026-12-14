@@ -444,66 +444,131 @@ const App = {
     }
   },
 
+  getMobileNavIcon(key) {
+    const k = String(key || '').toLowerCase();
+    const s = 'width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"';
+    if (k === 'all') return `<svg ${s}><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/></svg>`;
+    if (k.includes('resin')) return `<svg ${s}><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>`;
+    if (k.includes('pigment')) return `<svg ${s}><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="3"/></svg>`;
+    if (k.includes('stone')) return `<svg ${s}><polygon points="6 3 18 3 22 9 12 21 2 9"/></svg>`;
+    if (k.includes('mould') || k.includes('mold')) return `<svg ${s}><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>`;
+    if (k.includes('flower') || k.includes('dry') || k.includes('floral')) return `<svg ${s}><path d="M12 7.5a4.5 4.5 0 1 1 4.5 4.5M12 7.5A4.5 4.5 0 1 0 7.5 12M12 7.5V9m-4.5 3a4.5 4.5 0 1 0 4.5 4.5M7.5 12H9m3 4.5a4.5 4.5 0 1 0 4.5-4.5M12 16.5V15m4.5-3H15"/><circle cx="12" cy="12" r="2"/></svg>`;
+    if (k.includes('glitter') || k.includes('new')) return `<svg ${s}><path d="m12 3-1.9 5.8a2 2 0 0 1-1.3 1.3L3 12l5.8 1.9a2 2 0 0 1 1.3 1.3L12 21l1.9-5.8a2 2 0 0 1 1.3-1.3L21 12l-5.8-1.9a2 2 0 0 1-1.3-1.3Z"/></svg>`;
+    if (k.includes('tool') || k.includes('stand')) return `<svg ${s}><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>`;
+    if (k === 'account') return `<svg ${s}><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`;
+    if (k === 'terms') return `<svg ${s}><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>`;
+    if (k === 'privacy') return `<svg ${s}><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>`;
+    if (k === 'shipping') return `<svg ${s}><rect x="1" y="3" width="15" height="13" rx="1"/><polygon points="16 8 20 8 23 11 23 16 16 16 16 8"/><circle cx="5.5" cy="18.5" r="2.5"/><circle cx="18.5" cy="18.5" r="2.5"/></svg>`;
+    if (k === 'refund') return `<svg ${s}><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>`;
+    if (k === 'operator') return `<svg ${s}><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>`;
+    if (k === 'admin') return `<svg ${s}><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`;
+    return `<svg ${s}><path d="M12 2 2 7l10 5 10-5-10-5z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></svg>`;
+  },
+
   renderMobileNav() {
     const container = document.getElementById('mobileNavItems');
     if (!container) return;
 
     const cats = this.state.categories || [];
-    let html = '<div style="padding: 10px 0;">';
-    
-    html += '<div style="font-size:0.75rem; font-weight:800; text-transform:uppercase; color:var(--muted); padding:8px 16px; letter-spacing:0.5px;">Collections</div>';
-    
-    html += `
-      <button class="mobile-nav-link" type="button" onclick="window.location.hash=''; const cb = document.getElementById('closeMobileNav'); if (cb) cb.click();" style="display:flex; align-items:center; gap:10px; width:100%; padding:12px 16px; background:none; border:none; text-align:left; font-size:0.95rem; font-weight:700; color:var(--ink); cursor:pointer;">
-        <span>🏠</span> All Products
+    const activeCat = (this.state.activeCategory || 'All').toLowerCase();
+    const chevron = '<svg class="mn-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>';
+
+    const renderRow = (attr, iconKey, label, isActive = false, subtle = false) => `
+      <button class="mn-row ${isActive ? 'active' : ''} ${subtle ? 'subtle' : ''}" type="button" ${attr}>
+        <span class="mn-row-left">
+          <span class="mn-row-icon">${this.getMobileNavIcon(iconKey)}</span>
+          <span class="mn-row-label">${escapeHtml(label)}</span>
+        </span>
+        ${chevron}
       </button>
     `;
 
+    let collectionsHtml = renderRow('data-mn-cat="All"', 'all', 'All Products', activeCat === 'all');
     cats.forEach(c => {
-      html += `
-        <button class="mobile-nav-link" type="button" onclick="window.location.hash='#collection/${encodeURIComponent(c.name)}'; const cb = document.getElementById('closeMobileNav'); if (cb) cb.click();" style="display:flex; align-items:center; gap:10px; width:100%; padding:12px 16px; background:none; border:none; text-align:left; font-size:0.95rem; font-weight:700; color:var(--ink); cursor:pointer;">
-          <span>${c.emoji || '✨'}</span> ${escapeHtml(c.name)}
-        </button>
-      `;
+      const isAct = activeCat === c.name.toLowerCase();
+      collectionsHtml += renderRow(`data-mn-cat="${escapeHtml(c.name)}"`, c.name, c.name, isAct);
     });
 
-    html += '<div style="font-size:0.75rem; font-weight:800; text-transform:uppercase; color:var(--muted); padding:16px 16px 8px; letter-spacing:0.5px; border-top:1px solid var(--border); margin-top:10px;">Customer Service & Info</div>';
+    const careHtml = [
+      renderRow('data-mn-action="account"', 'account', 'Account & Orders', false, true),
+      renderRow('data-mn-policy="terms"', 'terms', 'Terms & Conditions', false, true),
+      renderRow('data-mn-policy="privacy"', 'privacy', 'Privacy & DPDP Policy', false, true),
+      renderRow('data-mn-policy="shipping"', 'shipping', 'Shipping & Delivery', false, true),
+      renderRow('data-mn-policy="refund"', 'refund', 'Return & Refund', false, true),
+      renderRow('data-mn-policy="operator"', 'operator', 'Business & Studio Info', false, true)
+    ].join('');
 
-    html += `
-      <button class="mobile-nav-link" type="button" onclick="if (typeof openPolicyModal === 'function') openPolicyModal('terms'); const cb = document.getElementById('closeMobileNav'); if (cb) cb.click();" style="display:flex; align-items:center; gap:10px; width:100%; padding:10px 16px; background:none; border:none; text-align:left; font-size:0.88rem; color:var(--muted); cursor:pointer;">
-        <span>📜</span> Terms & Conditions
-      </button>
-      <button class="mobile-nav-link" type="button" onclick="if (typeof openPolicyModal === 'function') openPolicyModal('shipping'); const cb = document.getElementById('closeMobileNav'); if (cb) cb.click();" style="display:flex; align-items:center; gap:10px; width:100%; padding:10px 16px; background:none; border:none; text-align:left; font-size:0.88rem; color:var(--muted); cursor:pointer;">
-        <span>🚚</span> Shipping & Delivery
-      </button>
-      <button class="mobile-nav-link" type="button" onclick="if (typeof openPolicyModal === 'function') openPolicyModal('refund'); const cb = document.getElementById('closeMobileNav'); if (cb) cb.click();" style="display:flex; align-items:center; gap:10px; width:100%; padding:10px 16px; background:none; border:none; text-align:left; font-size:0.88rem; color:var(--muted); cursor:pointer;">
-        <span>🔄</span> Return & Refund
-      </button>
-      <button class="mobile-nav-link" type="button" onclick="if (typeof openPolicyModal === 'function') openPolicyModal('operator'); const cb = document.getElementById('closeMobileNav'); if (cb) cb.click();" style="display:flex; align-items:center; gap:10px; width:100%; padding:10px 16px; background:none; border:none; text-align:left; font-size:0.88rem; color:var(--muted); cursor:pointer;">
-        <span>🏢</span> Business & Developer Info
-      </button>
-    `;
+    container.innerHTML = `
+      <div class="mn-content">
+        <div class="mn-group">
+          <div class="mn-group-label">Collections</div>
+          <div class="mn-list">${collectionsHtml}</div>
+        </div>
 
-    html += '<div style="font-size:0.75rem; font-weight:800; text-transform:uppercase; color:var(--muted); padding:16px 16px 8px; letter-spacing:0.5px; border-top:1px solid var(--border); margin-top:10px;">Store Administration</div>';
-    html += `
-      <div style="padding: 6px 16px 14px;">
-        <button class="mn-admin-btn" id="mobileOpenAdminBtn" type="button" style="width:100%; display:flex; align-items:center; justify-content:center; gap:8px; padding:10px 14px; background:var(--p); color:#fff; border:none; border-radius:10px; font-size:0.88rem; font-weight:700; cursor:pointer; box-shadow:0 2px 8px rgba(0,0,0,0.1);">
-          ⚙️ Admin Control Panel
+        <div class="mn-group mn-group-divided">
+          <div class="mn-group-label">Customer Care</div>
+          <div class="mn-list">${careHtml}</div>
+        </div>
+
+        <div class="mn-group mn-group-divided">
+          <div class="mn-group-label">Connect</div>
+          <div class="mn-quick-pills">
+            <a href="https://wa.me/918141994995" target="_blank" rel="noopener noreferrer" class="mn-connect-pill">WhatsApp</a>
+            <a href="https://instagram.com/rk_creation2208" target="_blank" rel="noopener noreferrer" class="mn-connect-pill">Instagram</a>
+            <a href="https://maps.google.com/?q=22.711314,71.635807" target="_blank" rel="noopener noreferrer" class="mn-connect-pill">Directions</a>
+          </div>
+        </div>
+      </div>
+
+      <div class="mn-footer">
+        <button class="mn-admin-btn" id="mobileOpenAdminBtn" type="button">
+          ${this.getMobileNavIcon('admin')}
+          <span>Admin Control Panel</span>
         </button>
       </div>
     `;
 
-    html += '</div>';
-    container.innerHTML = html;
+    const closeDrawer = () => {
+      const drawer = document.getElementById('mobileNavDrawer');
+      const overlay = document.getElementById('drawerOverlay');
+      if (drawer) drawer.classList.remove('open');
+      if (overlay) overlay.classList.remove('open');
+      document.body.style.overflow = '';
+    };
+
+    container.querySelectorAll('[data-mn-cat]').forEach(btn => {
+      btn.onclick = () => {
+        const cat = btn.dataset.mnCat;
+        closeDrawer();
+        if (cat === 'All') {
+          window.location.hash = '';
+          this.showHomePage(true);
+        } else {
+          window.location.hash = `#collection/${encodeURIComponent(cat)}`;
+        }
+      };
+    });
+
+    container.querySelectorAll('[data-mn-action]').forEach(btn => {
+      btn.onclick = () => {
+        const action = btn.dataset.mnAction;
+        closeDrawer();
+        if (action === 'account' && typeof Auth !== 'undefined') Auth.open();
+      };
+    });
+
+    container.querySelectorAll('[data-mn-policy]').forEach(btn => {
+      btn.onclick = () => {
+        const policy = btn.dataset.mnPolicy;
+        closeDrawer();
+        if (typeof openPolicyModal === 'function') openPolicyModal(policy);
+      };
+    });
 
     const adminBtn = container.querySelector('#mobileOpenAdminBtn');
     if (adminBtn) {
       adminBtn.onclick = () => {
-        const drawer = document.getElementById('mobileNavDrawer');
-        const overlay = document.getElementById('drawerOverlay');
-        if (drawer) drawer.classList.remove('open');
-        if (overlay) overlay.classList.remove('open');
-        document.body.style.overflow = '';
+        closeDrawer();
         if (typeof Admin !== 'undefined' && typeof Admin.open === 'function') {
           Admin.open();
         } else {
@@ -1926,56 +1991,14 @@ const App = {
           .join('');
       });
 
-      // 2. Populate mobile drawer
-      const mobileEl = document.getElementById('mobileNavItems');
-      if (mobileEl) {
-        let mobileHTML = '';
-        const row1Links = links.filter(l => l.row === 1);
-        const row2Links = links.filter(l => l.row === 2);
-        const row3Links = links.filter(l => l.row === 3);
+      // 2. Populate mobile drawer using unified renderer
+      this.renderMobileNav();
 
-        mobileHTML += `
-          <div class="mobile-nav-section">
-            <h4 class="mn-section-title">✨ Featured Categories</h4>
-            <div class="mn-links-grid">
-              ${row1Links.map(l => `<button class="mn-link ${l.featured ? 'featured' : ''}" data-cat="${l.label}">${l.label}</button>`).join('')}
-            </div>
-          </div>
-          <div class="mobile-nav-section" style="margin-top: 20px;">
-            <h4 class="mn-section-title">🎨 Premium Supplies</h4>
-            <div class="mn-links-grid">
-              ${row2Links.map(l => `<button class="mn-link ${l.featured ? 'featured' : ''}" data-cat="${l.label}">${l.label}</button>`).join('')}
-            </div>
-          </div>
-          <div class="mobile-nav-section" style="margin-top: 20px;">
-            <h4 class="mn-section-title">💬 Connect & Support</h4>
-            <div class="mn-links-grid">
-              ${row3Links.map(l => `<button class="mn-link ${l.featured ? 'featured' : ''}" data-cat="${l.label}">${l.label}</button>`).join('')}
-            </div>
-          </div>
-          <div class="mobile-nav-section" style="margin-top: 25px; border-top: 1.5px dashed var(--border); padding-top: 15px;">
-            <button class="mn-admin-btn" id="mobileOpenAdminBtn">
-              ⚙️ Admin Control Panel
-            </button>
-          </div>
-        `;
-        mobileEl.innerHTML = mobileHTML;
-      }
-
-      // 3. Attach click handlers for all links (desktop + mobile)
-      const allNavLinks = document.querySelectorAll('.site-nav .nav-link, .mobile-nav-drawer .mn-link');
-      allNavLinks.forEach(a => {
+      // 3. Attach click handlers for desktop nav links
+      document.querySelectorAll('.site-nav .nav-link').forEach(a => {
         a.onclick = (e) => {
           e.preventDefault();
           const label = a.dataset.cat;
-          
-          // Close mobile menu drawer automatically on link click
-          const drawer = document.getElementById('mobileNavDrawer');
-          const overlay = document.getElementById('drawerOverlay');
-          if (drawer) drawer.classList.remove('open');
-          const cartOpen = document.getElementById('cartDrawer') && document.getElementById('cartDrawer').classList.contains('open');
-          const wlOpen = document.getElementById('wishlistDrawer') && document.getElementById('wishlistDrawer').classList.contains('open');
-          if (!cartOpen && !wlOpen && overlay) overlay.classList.remove('open');
 
           if (label === 'WhatsApp Community') {
             window.open('https://wa.me/918141994995', '_blank');
@@ -1995,22 +2018,6 @@ const App = {
           }
         };
       });
-
-      // 4. Attach click event for mobile admin button
-      const mobAdminBtn = document.getElementById('mobileOpenAdminBtn');
-      if (mobAdminBtn) {
-        mobAdminBtn.onclick = (e) => {
-          if (e) e.preventDefault();
-          const drawer = document.getElementById('mobileNavDrawer');
-          const overlay = document.getElementById('drawerOverlay');
-          if (drawer) drawer.classList.remove('open');
-          const cartOpen = document.getElementById('cartDrawer') && document.getElementById('cartDrawer').classList.contains('open');
-          const wlOpen = document.getElementById('wishlistDrawer') && document.getElementById('wishlistDrawer').classList.contains('open');
-          if (!cartOpen && !wlOpen && overlay) overlay.classList.remove('open');
-          
-          window.open('/admin', '_blank');
-        };
-      }
 
       this.syncNavbarActiveState();
     } catch {}
