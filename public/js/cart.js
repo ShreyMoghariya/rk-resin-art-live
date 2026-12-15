@@ -91,22 +91,29 @@ const Cart = {
     if (footer) footer.style.display = 'block';
     if (totalEl) totalEl.textContent = `₹${this.total().toLocaleString('en-IN')}`;
 
-    container.innerHTML = this.items.map(item => `
-      <div class="cart-item" data-id="${item.id}" data-variant="${item.selectedVariant || ''}">
-        <div class="cart-item-thumb" style="background:${item.thumbBg || '#f0eef8'}">
-          ${item.imageUrl ? `<img src="${item.imageUrl}" alt="${item.name}">` : (item.emoji || '📦')}
+    container.innerHTML = this.items.map(item => {
+      const safeId = escapeHtml(item.id);
+      const safeVariant = escapeHtml(item.selectedVariant || '');
+      const safeName = escapeHtml(item.name);
+      const safeImg = sanitizeUrl(item.imageUrl || '');
+      const safeBg = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(item.thumbBg || '').trim()) ? item.thumbBg.trim() : '#f0eef8';
+      return `
+      <div class="cart-item" data-id="${safeId}" data-variant="${safeVariant}">
+        <div class="cart-item-thumb" style="background:${safeBg}">
+          ${safeImg ? `<img src="${escapeHtml(safeImg)}" alt="${safeName}">` : escapeHtml(item.emoji || '📦')}
         </div>
         <div class="cart-item-info">
-          <div class="cart-item-name">${item.name}</div>
-          <div class="cart-item-price">₹${(item.price * item.qty).toLocaleString('en-IN')}</div>
+          <div class="cart-item-name">${safeName}</div>
+          <div class="cart-item-price">₹${(Number(item.price || 0) * Number(item.qty || 1)).toLocaleString('en-IN')}</div>
           <div class="cart-item-controls">
-            <button class="qty-btn" data-action="dec" data-id="${item.id}" data-variant="${item.selectedVariant || ''}">−</button>
-            <span class="qty-val">${item.qty}</span>
-            <button class="qty-btn" data-action="inc" data-id="${item.id}" data-variant="${item.selectedVariant || ''}">+</button>
+            <button class="qty-btn" data-action="dec" data-id="${safeId}" data-variant="${safeVariant}">−</button>
+            <span class="qty-val">${Number(item.qty || 1)}</span>
+            <button class="qty-btn" data-action="inc" data-id="${safeId}" data-variant="${safeVariant}">+</button>
           </div>
         </div>
-        <button class="remove-btn" data-remove="${item.id}" data-variant="${item.selectedVariant || ''}" title="Remove">×</button>
-      </div>`).join('');
+        <button class="remove-btn" data-remove="${safeId}" data-variant="${safeVariant}" title="Remove">×</button>
+      </div>`;
+    }).join('');
 
     // bind controls
     container.querySelectorAll('.qty-btn').forEach(btn => {

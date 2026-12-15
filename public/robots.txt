@@ -1,4 +1,6 @@
 User-agent: *
 Allow: /
+Disallow: /admin
+Disallow: /api/
 
-Sitemap: https://www.rkresinart.com/sitemap.xml
+Sitemap: https://rkresinart.com/sitemap.xml

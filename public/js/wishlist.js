@@ -149,7 +149,7 @@ const Wishlist = {
       alertBoxHTML = `
         <div class="wishlist-stock-alert-box" style="margin-bottom: 16px; padding: 10px 12px; background: rgba(15,118,110,0.05); border: 1px dashed var(--p); border-radius: 10px; font-size: 0.75rem; color: var(--p); display: flex; align-items: center; gap: 8px;">
           <span style="font-size:1.1rem">🔔</span>
-          <span>We'll automatically email you at <strong>${user.email}</strong> when wishlisted items are back in stock!</span>
+          <span>We'll automatically email you at <strong>${escapeHtml(user.email)}</strong> when wishlisted items are back in stock!</span>
         </div>
       `;
     } else {
@@ -159,27 +159,33 @@ const Wishlist = {
           <p style="font-size: 0.78rem; font-weight: 700; margin: 0 0 4px; color: var(--ink); display: flex; align-items: center; gap: 6px;"><span style="font-size:1rem">📧</span> Stock Alerts</p>
           <p style="font-size: 0.7rem; color: var(--muted); margin: 0 0 8px;">Enter your email to get notified when these items go back in stock.</p>
           <div style="display: flex; gap: 6px;">
-            <input type="email" id="wlSubscribeEmail" value="${savedEmail}" placeholder="you@email.com" style="flex: 1; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); font-size: 0.78rem; outline: none; background: var(--white); color: var(--ink);">
+            <input type="email" id="wlSubscribeEmail" value="${escapeHtml(savedEmail)}" placeholder="you@email.com" style="flex: 1; padding: 6px 10px; border-radius: 6px; border: 1px solid var(--border); font-size: 0.78rem; outline: none; background: var(--white); color: var(--ink);">
             <button id="wlSubscribeBtn" style="padding: 6px 12px; font-size: 0.78rem; font-weight: 700; background: var(--p); color: #fff; border: none; border-radius: 6px; cursor: pointer; transition: background 0.2s;">Alert Me</button>
           </div>
         </div>
       `;
     }
 
-    container.innerHTML = alertBoxHTML + `<div class="wishlist-items-list" style="display:flex; flex-direction:column; gap:12px;">` + this.items.map(item => `
-      <div class="cart-item" data-id="${item.id}" style="position:relative;">
-        <div class="cart-item-thumb" style="background:${item.thumbBg || '#f0eef8'}">
-          ${item.imageUrl ? `<img src="${item.imageUrl}" alt="${item.name}">` : (item.emoji || '📦')}
+    container.innerHTML = alertBoxHTML + `<div class="wishlist-items-list" style="display:flex; flex-direction:column; gap:12px;">` + this.items.map(item => {
+      const safeId = escapeHtml(item.id);
+      const safeName = escapeHtml(item.name);
+      const safeImg = sanitizeUrl(item.imageUrl || '');
+      const safeBg = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(item.thumbBg || '').trim()) ? item.thumbBg.trim() : '#f0eef8';
+      return `
+      <div class="cart-item" data-id="${safeId}" style="position:relative;">
+        <div class="cart-item-thumb" style="background:${safeBg}">
+          ${safeImg ? `<img src="${escapeHtml(safeImg)}" alt="${safeName}">` : escapeHtml(item.emoji || '📦')}
         </div>
         <div class="cart-item-info">
-          <div class="cart-item-name" style="font-weight: 700;">${item.name}</div>
-          <div class="cart-item-price" style="color: var(--red); font-weight: 800; font-size: 0.95rem;">₹${item.price.toLocaleString('en-IN')}</div>
+          <div class="cart-item-name" style="font-weight: 700;">${safeName}</div>
+          <div class="cart-item-price" style="color: var(--red); font-weight: 800; font-size: 0.95rem;">₹${Number(item.price || 0).toLocaleString('en-IN')}</div>
           <div class="wishlist-item-actions" style="margin-top: 8px;">
-            <button class="wl-add-cart-btn" data-id="${item.id}">Add to Cart 🛒</button>
+            <button class="wl-add-cart-btn" data-id="${safeId}">Add to Cart 🛒</button>
           </div>
         </div>
-        <button class="wl-remove-btn" data-remove="${item.id}" title="Remove from Wishlist">×</button>
-      </div>`).join('') + `</div>`;
+        <button class="wl-remove-btn" data-remove="${safeId}" title="Remove from Wishlist">×</button>
+      </div>`;
+    }).join('') + `</div>`;
 
     // bind controls
     container.querySelectorAll('.wl-add-cart-btn').forEach(btn => {

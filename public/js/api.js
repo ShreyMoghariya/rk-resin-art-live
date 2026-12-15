@@ -1,3 +1,31 @@
+// ── Shared Frontend Security Helpers ────────────────────────
+function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/`/g, '&#96;');
+}
+
+function sanitizeUrl(raw, fallback = '') {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return /[\r\n<>"'`]/.test(trimmed) ? fallback : trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed, window.location.origin);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return trimmed;
+    }
+  } catch {}
+  return fallback;
+}
+
 // ── API Base ────────────────────────────────────────────────
 const BASE = '';  // same origin; change to http://localhost:3000 if separate
 

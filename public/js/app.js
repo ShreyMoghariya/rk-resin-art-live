@@ -16,15 +16,7 @@ function loadRazorpaySDK() {
   });
 }
 
-function escapeHtml(str) {
-  if (!str) return '';
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
-}
+// escapeHtml & sanitizeUrl are provided globally by api.js
 
 // ── App State ────────────────────────────────────────────────
 const Lightbox = {
@@ -88,7 +80,7 @@ const Lightbox = {
         thumbsEl.style.display = 'flex';
         thumbsEl.innerHTML = this.images.map((img, i) => `
           <button class="lightbox-thumb${i === this.currentIndex ? ' active' : ''}" data-idx="${i}" type="button">
-            <img src="${img}" alt="thumb ${i+1}">
+            <img src="${escapeHtml(sanitizeUrl(img))}" alt="thumb ${i+1}">
           </button>
         `).join('');
         thumbsEl.querySelectorAll('.lightbox-thumb').forEach(btn => {
@@ -579,8 +571,31 @@ const App = {
     }
   },
 
-  // ── Hash Router ───────────────────────────────────────────
+  updateSeoMeta({ title, description, canonicalPath = '/' } = {}) {
+    const defaultTitle = 'RK RESIN ART | RK Creation · RK Chhab & RK Resin by Rinku Patel (Rinkuben Moghariya)';
+    const defaultDesc = 'Official store of RK RESIN ART (RK CREATION & RK CHHAB) by Rinku Patel (Rinkuben Moghariya / Rinkuben Resin). Shop UV resin, epoxy resin, mica pigments, silicone moulds, dry flowers & handmade resin chhab pan-India.';
+    const finalTitle = title || defaultTitle;
+    const finalDesc = description || defaultDesc;
+    const finalCanonical = `https://rkresinart.com${canonicalPath || '/'}`;
+    document.title = finalTitle;
+    const descMeta = document.querySelector('meta[name="description"]');
+    if (descMeta) descMeta.setAttribute('content', finalDesc);
+    const canonLink = document.querySelector('link[rel="canonical"]');
+    if (canonLink) canonLink.setAttribute('href', finalCanonical);
+  },
+
+  // ── Hash & Query Router ───────────────────────────────────
   initRouter() {
+    let initialQueryHandled = false;
+    const clearSearchQueryUrl = () => {
+      if (window.location.search) {
+        const params = new URLSearchParams(window.location.search);
+        if (params.has('product') || params.has('category') || params.has('search')) {
+          history.replaceState('', document.title, window.location.pathname);
+        }
+      }
+    };
+
     const route = () => {
       const hash = window.location.hash;
       const match = hash.match(/^#collection\/(.+)$/);
@@ -589,26 +604,59 @@ const App = {
         this.showCollectionPage(decodeURIComponent(match[1]));
       } else if (prodMatch) {
         this.showProductPage(Number(prodMatch[1]));
+      } else if (!initialQueryHandled && window.location.search) {
+        initialQueryHandled = true;
+        const params = new URLSearchParams(window.location.search);
+        const qProd = params.get('product');
+        const qCat = params.get('category');
+        const qSearch = params.get('search');
+        if (qProd) {
+          this.showProductPage(Number(qProd));
+          return;
+        }
+        if (qCat) {
+          this.showCollectionPage(this.resolveCategoryName(qCat));
+          return;
+        }
+        if (qSearch) {
+          this.state.searchQuery = qSearch.trim();
+          const si = document.getElementById('searchInput');
+          if (si) si.value = this.state.searchQuery;
+          this.loadProducts();
+          return;
+        }
+        this.showHomePage();
       } else if (hash === '' || hash === '#') {
         this.showHomePage();
       }
     };
     window.addEventListener('hashchange', route);
-    // Run on load (in case page is opened with a hash)
+    // Run on load (in case page is opened with a hash or query params)
     route();
 
     // Back button in collection header
     const backBtn = document.getElementById('collPageBack');
-    if (backBtn) backBtn.onclick = () => { window.location.hash = ''; };
+    if (backBtn) {
+      backBtn.onclick = () => {
+        clearSearchQueryUrl();
+        if (window.location.hash) {
+          window.location.hash = '';
+        } else {
+          this.showHomePage(true);
+        }
+      };
+    }
 
     // Back button on product page
     const prodBackBtn = document.getElementById('productPageBack');
     if (prodBackBtn) {
       prodBackBtn.onclick = () => {
-        if (window.history.length > 1) {
+        if (window.location.hash && window.history.length > 1) {
           window.history.back();
         } else {
+          clearSearchQueryUrl();
           window.location.hash = '';
+          this.showHomePage(true);
         }
       };
     }
@@ -723,6 +771,12 @@ const App = {
     const shopHeading = document.getElementById('shopHeading');
     if (shopHeading) shopHeading.textContent = parentCat;
 
+    this.updateSeoMeta({
+      title: `${parentCat} — RK RESIN ART | RK Creation · RK Chhab by Rinku Patel (Rinkuben Moghariya)`,
+      description: `Shop ${parentCat} online from RK RESIN ART (RK CREATION & RK CHHAB) by Rinku Patel (Rinkuben Moghariya / Rinkuben Resin). Pan-India delivery from Surendranagar, Gujarat.`,
+      canonicalPath: `/?category=${encodeURIComponent(parentCat)}`
+    });
+
     this.state.activeCategory = parentCat;
     this.state.searchQuery = '';
     this.state.page = 1;
@@ -737,6 +791,7 @@ const App = {
     window.scrollTo({ top: 0, behavior: 'smooth' });
   },
   async showHomePage(forceFresh = false) {
+    this.updateSeoMeta();
     document.body.classList.remove('product-page-active');
     const banner = document.getElementById('bannerSection');
     const colls  = document.getElementById('collectionsSection');
@@ -824,23 +879,31 @@ const App = {
         return;
       }
 
+      const seoPrice = Number(prod.price || (prod.variants && prod.variants[0] && prod.variants[0].price) || 0);
+      this.updateSeoMeta({
+        title: `${prod.name} — RK RESIN ART | RK Creation · RK Chhab by Rinku Patel`,
+        description: `Buy ${prod.name} (${prod.category || 'Resin Art Supplies'}) at ₹${seoPrice} from RK RESIN ART / RK CREATION / RK CHHAB by Rinku Patel (Rinkuben Moghariya / Rinkuben Resin).`,
+        canonicalPath: `/?product=${encodeURIComponent(prod.id)}`
+      });
+
       const cat = this.state.categories.find(c => c.name === prod.category) || {};
       const hasVariants = prod.variants && prod.variants.length > 0 && prod.variantLabel;
       const variantLabel = prod.variantLabel || '';
       
+      const safeBadgeSlug = prod.badge ? String(prod.badge).toLowerCase().replace(/[^a-z0-9_-]/g, '') : '';
       const badgeHTML = prod.badge 
-        ? `<span class="prod-badge modal-badge badge-${prod.badge.toLowerCase()}">${prod.badge}</span>` 
+        ? `<span class="prod-badge modal-badge badge-${safeBadgeSlug}">${escapeHtml(prod.badge)}</span>` 
         : '';
         
       let variantsHTML = '';
       if (hasVariants) {
         variantsHTML = `
           <div class="modal-variants-section">
-            <label class="modal-variants-label">Select ${variantLabel}:</label>
+            <label class="modal-variants-label">Select ${escapeHtml(variantLabel)}:</label>
             <div class="modal-variants-chips">
               ${prod.variants.map((v, i) => `
-                <button class="variant-chip${i === 0 ? ' selected' : ''}" data-vi="${i}" data-label="${v.label}" data-price="${v.price}" type="button">
-                  ${v.label}
+                <button class="variant-chip${i === 0 ? ' selected' : ''}" data-vi="${i}" data-label="${escapeHtml(v.label)}" data-price="${escapeHtml(v.price)}" type="button">
+                  ${escapeHtml(v.label)}
                 </button>`).join('')}
             </div>
           </div>`;
@@ -856,7 +919,7 @@ const App = {
         : '';
 
       const origPrice = hasVariants ? (prod.variants[0].originalPrice || null) : (prod.originalPrice || null);
-      const origHTML = origPrice ? `<span class="price-original">₹${origPrice}</span>` : '';
+      const origHTML = origPrice ? `<span class="price-original">₹${escapeHtml(origPrice)}</span>` : '';
 
       const isWl = typeof Wishlist !== 'undefined' && Wishlist.has(prod.id);
       const wlIcon = isWl 
@@ -868,16 +931,18 @@ const App = {
       // Multi-photo gallery setup for full product page view
       const getGalleryImagesForSelection = (v, p) => {
         if (v && v.images && Array.isArray(v.images) && v.images.length > 0) {
-          return v.images.slice(0, 3);
+          return v.images.slice(0, 3).map(u => sanitizeUrl(u)).filter(Boolean);
         }
         if (v && v.imageUrl) {
-          return [v.imageUrl];
+          const safe = sanitizeUrl(v.imageUrl);
+          return safe ? [safe] : [];
         }
         if (p && p.images && Array.isArray(p.images) && p.images.length > 0) {
-          return p.images.slice(0, 3);
+          return p.images.slice(0, 3).map(u => sanitizeUrl(u)).filter(Boolean);
         }
         if (p && p.imageUrl) {
-          return [p.imageUrl];
+          const safe = sanitizeUrl(p.imageUrl);
+          return safe ? [safe] : [];
         }
         return [];
       };
@@ -887,6 +952,7 @@ const App = {
       let currentImgIdx = 0;
 
       const mainImgSrc = currentGallery[0] || null;
+      const safeCatColor = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(cat.color || '').trim()) ? cat.color.trim() : '#f0eef8';
       const arrowsHTML = currentGallery.length > 1 ? `
         <button class="pdp-img-arrow prev" id="ppImgPrev" type="button" aria-label="Previous photo">‹</button>
         <button class="pdp-img-arrow next" id="ppImgNext" type="button" aria-label="Next photo">›</button>
@@ -895,18 +961,18 @@ const App = {
       const mainImgHTML = mainImgSrc
         ? `<div class="pdp-main-img-wrap" id="ppMainImgWrap" title="Click to view full screen">
             ${arrowsHTML}
-            <img class="pdp-main-img" id="ppMainImg" src="${mainImgSrc}" alt="${prod.name}">
+            <img class="pdp-main-img" id="ppMainImg" src="${escapeHtml(mainImgSrc)}" alt="${escapeHtml(prod.name)}">
             <button class="pdp-zoom-badge" id="ppZoomBadge" type="button">🔍 Fullscreen</button>
           </div>`
-        : `<div class="pdp-main-img-wrap pdp-emoji-wrap" id="ppMainImgWrap" style="background:${cat.color || '#f0eef8'}">
-            <div class="pdp-emoji-big">${prod.emoji || '📦'}</div>
+        : `<div class="pdp-main-img-wrap pdp-emoji-wrap" id="ppMainImgWrap" style="background:${safeCatColor}">
+            <div class="pdp-emoji-big">${escapeHtml(prod.emoji || '📦')}</div>
           </div>`;
 
       const thumbnailsHTML = currentGallery.length > 0 ? `
         <div class="pdp-thumbs" id="ppThumbs" style="${currentGallery.length <= 1 ? 'display:none' : ''}">
           ${currentGallery.map((img, i) => `
-            <button class="pdp-thumb${i === 0 ? ' active' : ''}" data-index="${i}" data-img="${img}" type="button">
-              <img src="${img}" alt="view ${i+1}">
+            <button class="pdp-thumb${i === 0 ? ' active' : ''}" data-index="${i}" data-img="${escapeHtml(img)}" type="button">
+              <img src="${escapeHtml(img)}" alt="view ${i+1}">
             </button>`).join('')}
         </div>` : `<div class="pdp-thumbs" id="ppThumbs" style="display:none"></div>`;
 
@@ -924,20 +990,20 @@ const App = {
 
             <!-- Right: All actions - always visible -->
             <div class="pp-action-col">
-              <div class="modal-prod-cat">${prod.category}</div>
+              <div class="modal-prod-cat">${escapeHtml(prod.category)}</div>
               ${badgeHTML}
-              <h1 class="modal-prod-name pp-title">${prod.name}</h1>
-              ${prod.unit ? `<div class="modal-prod-unit">${prod.unit}</div>` : ''}
+              <h1 class="modal-prod-name pp-title">${escapeHtml(prod.name)}</h1>
+              ${prod.unit ? `<div class="modal-prod-unit">${escapeHtml(prod.unit)}</div>` : ''}
 
               <div class="modal-prod-price-block">
-                <div class="modal-prod-price" id="ppPriceDisplay">₹${initPrice} ${origHTML}</div>
+                <div class="modal-prod-price" id="ppPriceDisplay">₹${escapeHtml(initPrice)} ${origHTML}</div>
               </div>
 
               ${variantsHTML}
 
               <div class="pp-stock-row">
                 <span class="modal-prod-stock" id="ppStockDisplay">
-                  ${initStock > 0 ? (this.state.trackStock ? `✅ In Stock (${initStock} units)` : '✅ In Stock') : '❌ Out of Stock'}
+                  ${initStock > 0 ? (this.state.trackStock ? `✅ In Stock (${Number(initStock)} units)` : '✅ In Stock') : '❌ Out of Stock'}
                 </span>
                 <span class="modal-delivery-info">🚚 Free Delivery above ₹999</span>
               </div>
@@ -952,7 +1018,7 @@ const App = {
                 </button>
               </div>
               <div class="pp-wishlist-row">
-                <button class="modal-wishlist-btn pp-wl-inline ${isWl ? 'active' : ''}" id="ppWishlistBtn" data-pid="${prod.id}">
+                <button class="modal-wishlist-btn pp-wl-inline ${isWl ? 'active' : ''}" id="ppWishlistBtn" data-pid="${escapeHtml(prod.id)}">
                   ${wlIcon}
                   <span>${isWl ? 'Saved to Wishlist' : 'Add to Wishlist'}</span>
                 </button>
@@ -1082,10 +1148,13 @@ const App = {
 
             if (thumbsEl) {
               if (currentGallery.length > 1) {
-                thumbsEl.innerHTML = currentGallery.map((img, i) => `
-                  <button class="pdp-thumb${i === 0 ? ' active' : ''}" data-index="${i}" data-img="${img}" type="button">
-                    <img src="${img}" alt="view ${i+1}">
-                  </button>`).join('');
+                thumbsEl.innerHTML = currentGallery.map((img, i) => {
+                  const safeThumb = escapeHtml(sanitizeUrl(img));
+                  return `
+                  <button class="pdp-thumb${i === 0 ? ' active' : ''}" data-index="${i}" data-img="${safeThumb}" type="button">
+                    <img src="${safeThumb}" alt="view ${i+1}">
+                  </button>`;
+                }).join('');
                 thumbsEl.style.display = '';
               } else {
                 thumbsEl.innerHTML = '';
@@ -1216,15 +1285,19 @@ const App = {
       displayImageUrl = (firstV.images && firstV.images[0]) || firstV.imageUrl || null;
     }
 
-    if (displayImageUrl) {
-      const emojiHtml = product.emoji || '📦';
+    const safeBg = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(fallbackBg || '').trim()) ? String(fallbackBg).trim() : '#f7f7f8';
+    const safeUrl = sanitizeUrl(displayImageUrl || '');
+    const emojiHtml = escapeHtml(product.emoji || '📦');
+
+    if (safeUrl) {
       return `
-        <div class="prod-image-wrap ${size}" style="background:${fallbackBg}; ${aspectStyle}">
-          <img class="prod-image" src="${displayImageUrl}" alt="${product.name}" loading="lazy"
-            onerror="this.style.display='none';this.parentElement.innerHTML='<div class=\\'prod-emoji-fallback ${size}\\' style=\\'background:${fallbackBg}; ${aspectStyle}\\'>${emojiHtml}</div>';">
+        <div class="prod-image-wrap ${escapeHtml(size)}" style="background:${safeBg}; ${aspectStyle}">
+          <img class="prod-image" src="${escapeHtml(safeUrl)}" alt="${escapeHtml(product.name)}" loading="lazy"
+            onerror="this.style.display='none';if(this.nextElementSibling)this.nextElementSibling.style.display='flex';">
+          <div class="prod-emoji-fallback ${escapeHtml(size)}" style="display:none; background:${safeBg}; ${aspectStyle}">${emojiHtml}</div>
         </div>`;
     }
-    return `<div class="prod-emoji-fallback ${size}" style="background:${fallbackBg}; ${aspectStyle}">${product.emoji || '📦'}</div>`;
+    return `<div class="prod-emoji-fallback ${escapeHtml(size)}" style="background:${safeBg}; ${aspectStyle}">${emojiHtml}</div>`;
   },
 
   async getRelatedProducts(product, sourceProducts = []) {
@@ -1627,13 +1700,14 @@ const App = {
     const cur = this.state.bannerCur;
 
     track.innerHTML = banners.map(b => {
-      const desktopImg = b.imageUrl || b.desktopImageUrl || '';
-      const mobileImg = b.mobileImageUrl || desktopImg;
+      const desktopImg = sanitizeUrl(b.imageUrl || b.desktopImageUrl || '');
+      const mobileSource = sanitizeUrl(b.mobileImageUrl || '');
+      const mobileImg = mobileSource || desktopImg;
       return `
-      <div class="banner-slide" style="cursor: zoom-in;" data-desktop-url="${desktopImg}" data-mobile-url="${mobileImg}">
+      <div class="banner-slide" style="cursor: zoom-in;" data-desktop-url="${escapeHtml(desktopImg)}" data-mobile-url="${escapeHtml(mobileImg)}">
         <picture class="banner-picture" style="width:100%; height:100%; display:block; position:absolute; top:0; left:0;">
-          ${b.mobileImageUrl ? `<source media="(max-width: 768px)" srcset="${b.mobileImageUrl}">` : ''}
-          <img class="bs-background-image" src="${desktopImg || mobileImg}" alt="RK Resin Art Banner">
+          ${mobileSource ? `<source media="(max-width: 768px)" srcset="${escapeHtml(mobileSource)}">` : ''}
+          <img class="bs-background-image" src="${escapeHtml(desktopImg || mobileImg)}" alt="RK Resin Art Banner">
         </picture>
       </div>`;
     }).join('');
@@ -1987,7 +2061,7 @@ const App = {
         if (!el) return;
         el.innerHTML = links
           .filter(l => l.row === row)
-          .map(l => `<button class="nav-link ${l.featured ? 'featured' : ''}" data-cat="${l.label}">${l.label}</button>`)
+          .map(l => `<button class="nav-link ${l.featured ? 'featured' : ''}" data-cat="${escapeHtml(l.label)}">${escapeHtml(l.label)}</button>`)
           .join('');
       });
 
@@ -2001,7 +2075,7 @@ const App = {
           const label = a.dataset.cat;
 
           if (label === 'WhatsApp Community') {
-            window.open('https://wa.me/918141994995', '_blank');
+            window.open('https://wa.me/918141994995', '_blank', 'noopener,noreferrer');
             return;
           }
           if (label === 'Contact Us') {
@@ -2075,8 +2149,8 @@ const App = {
     if (!row) return;
     const all = [{ id: 0, name: 'All', emoji: '🛍', color: '#f0eef8' }, ...cats];
     row.innerHTML = all.map(c =>
-      `<button class="cat-pill ${this.state.activeCategory === c.name ? 'active' : ''}" data-name="${c.name}">
-        ${c.emoji} ${c.name}
+      `<button class="cat-pill ${this.state.activeCategory === c.name ? 'active' : ''}" data-name="${escapeHtml(c.name)}">
+        ${escapeHtml(c.emoji)} ${escapeHtml(c.name)}
        </button>`
     ).join('');
     row.querySelectorAll('.cat-pill').forEach(btn => {
@@ -2105,14 +2179,17 @@ const App = {
     }));
 
     const buildCard = ({ cat, img }, hidden) => {
-      const thumb = img
-        ? `<img src="${img}" alt="${cat.name}" loading="lazy">`
-        : `<div class="coll-emoji-fallback" style="background:${cat.color || '#f0eef8'}">${cat.emoji || '📦'}</div>`;
+      const safeName = escapeHtml(cat.name);
+      const safeImg = sanitizeUrl(img || '');
+      const safeColor = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(cat.color || '').trim()) ? cat.color.trim() : '#f0eef8';
+      const thumb = safeImg
+        ? `<img src="${escapeHtml(safeImg)}" alt="${safeName}" loading="lazy">`
+        : `<div class="coll-emoji-fallback" style="background:${safeColor}">${escapeHtml(cat.emoji || '📦')}</div>`;
       return `
-        <div class="collection-card${hidden ? ' coll-hidden' : ''}" data-coll="${cat.name}" title="Browse ${cat.name}" role="button" tabindex="0" aria-label="Browse ${cat.name} collection">
+        <div class="collection-card${hidden ? ' coll-hidden' : ''}" data-coll="${safeName}" title="Browse ${safeName}" role="button" tabindex="0" aria-label="Browse ${safeName} collection">
           <div class="collection-img-wrap">${thumb}</div>
           <div class="collection-label">
-            <span>${cat.name}</span>
+            <span>${safeName}</span>
             <span class="coll-arrow">→</span>
           </div>
         </div>`;
@@ -2246,7 +2323,7 @@ const App = {
 
       this.renderProducts(res);
     } catch (e) {
-      grid.innerHTML = `<div class="no-results"><div class="nr-icon">😕</div><p>Failed to load products</p><small>${e.message}</small></div>`;
+      grid.innerHTML = `<div class="no-results"><div class="nr-icon">😕</div><p>Failed to load products</p><small>${escapeHtml(e.message)}</small></div>`;
     }
   },
 
@@ -2271,13 +2348,15 @@ const App = {
           "@type": "Product",
           "@id": `https://rkresinart.com/#product-${p.id}`,
           "name": p.name,
-          "image": p.image || (p.images && p.images[0]) || "https://rkresinart.com/logo.png",
-          "description": p.description || `Buy ${p.name} online from RK Resin Art. High quality ${p.category || 'craft supplies'} at best price.`,
+          "category": p.category || "Resin Art Supplies",
+          "brand": { "@type": "Brand", "name": "RK RESIN ART" },
+          "image": p.imageUrl || p.image || (p.images && p.images[0]) || "https://rkresinart.com/logo.png",
+          "description": p.description || `Buy ${p.name} online from RK RESIN ART (RK CREATION & RK CHHAB) by Rinku Patel / Rinkuben Moghariya.`,
           "offers": {
             "@type": "Offer",
             "price": p.price,
             "priceCurrency": "INR",
-            "availability": "https://schema.org/InStock",
+            "availability": Number(p.stock) === 0 ? "https://schema.org/OutOfStock" : "https://schema.org/InStock",
             "url": `https://rkresinart.com/?product=${p.id}`
           }
         }))
@@ -2344,15 +2423,17 @@ const App = {
       const heartIcon = isWishlisted
         ? `<svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" style="color: var(--red);"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>`
         : `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>`;
-      const wishlistCardBtnHTML = `<button class="wishlist-card-btn ${isWishlisted ? 'active' : ''}" data-pid="${p.id}" type="button" aria-label="Wishlist" title="${isWishlisted ? 'Remove from Wishlist' : 'Add to Wishlist'}">${heartIcon}</button>`;
+      const wishlistCardBtnHTML = `<button class="wishlist-card-btn ${isWishlisted ? 'active' : ''}" data-pid="${escapeHtml(p.id)}" type="button" aria-label="Wishlist" title="${isWishlisted ? 'Remove from Wishlist' : 'Add to Wishlist'}">${heartIcon}</button>`;
 
       // Brand / Category in golden serif typography
       const brandName = p.brand || p.category || 'RK Resin Art';
+      const safeCatBg = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(cat.color || '').trim()) ? cat.color.trim() : '#f7f7f8';
+      const safePid = escapeHtml(p.id);
 
       return `
-        <div class="prod-card frameless-card" data-pid="${p.id}">
-          <div class="prod-thumb" style="background:${cat.color || '#f7f7f8'};">
-            ${this.productMedia(p, cat.color || '#f7f7f8')}
+        <div class="prod-card frameless-card" data-pid="${safePid}">
+          <div class="prod-thumb" style="background:${safeCatBg};">
+            ${this.productMedia(p, safeCatBg)}
             ${badgeHTML}
             ${wishlistCardBtnHTML}
             <div class="prod-quickview-overlay">QUICK VIEW</div>
@@ -2368,8 +2449,8 @@ const App = {
             </div>
             ${offerHTML}
             <div class="prod-card-btns">
-              <button class="add-to-cart-btn" data-pid="${p.id}" type="button">Add to Cart</button>
-              <button class="buy-now-btn" data-pid="${p.id}" type="button">${this.state.cartEnabled !== false ? 'Buy Now' : 'Enquire Now'}</button>
+              <button class="add-to-cart-btn" data-pid="${safePid}" type="button">Add to Cart</button>
+              <button class="buy-now-btn" data-pid="${safePid}" type="button">${this.state.cartEnabled !== false ? 'Buy Now' : 'Enquire Now'}</button>
             </div>
           </div>
         </div>`;
@@ -2512,10 +2593,10 @@ const App = {
     const variantLabel = prod.variantLabel || 'Variant';
     const variantsHTML = hasVariants ? `
       <div class="pdp-variants-block">
-        <div class="pdp-variants-label">${variantLabel}</div>
+        <div class="pdp-variants-label">${escapeHtml(variantLabel)}</div>
         <div class="pdp-variants-chips">
           ${prod.variants.map((v, i) => `
-            <button class="pdp-chip${i === 0 ? ' selected' : ''}" data-vi="${i}" data-label="${v.label}" data-price="${v.price}" type="button">${v.label}</button>`).join('')}
+            <button class="pdp-chip${i === 0 ? ' selected' : ''}" data-vi="${i}" data-label="${escapeHtml(v.label)}" data-price="${escapeHtml(v.price)}" type="button">${escapeHtml(v.label)}</button>`).join('')}
         </div>
       </div>` : '';
 
@@ -2524,7 +2605,8 @@ const App = {
     const isOutOfStock = initStock === 0;
     const isLowStock = !isOutOfStock && initStock > 0 && initStock <= 5;
 
-    const badgeHTML = prod.badge ? `<span class="pdp-badge pdp-badge-${prod.badge.toLowerCase()}">${prod.badge}</span>` : '';
+    const safeModalBadgeSlug = prod.badge ? String(prod.badge).toLowerCase().replace(/[^a-z0-9_-]/g, '') : '';
+    const badgeHTML = prod.badge ? `<span class="pdp-badge pdp-badge-${safeModalBadgeSlug}">${escapeHtml(prod.badge)}</span>` : '';
 
     const stockBadge = isOutOfStock
       ? `<span class="pdp-stock-badge oos">❌ Out of Stock</span>`
@@ -2551,16 +2633,18 @@ const App = {
     // Helper to extract up to 3 angle photos for selected variant or base product
     const getGalleryImagesForSelection = (v, p) => {
       if (v && v.images && Array.isArray(v.images) && v.images.length > 0) {
-        return v.images.slice(0, 3);
+        return v.images.slice(0, 3).map(u => sanitizeUrl(u)).filter(Boolean);
       }
       if (v && v.imageUrl) {
-        return [v.imageUrl];
+        const safe = sanitizeUrl(v.imageUrl);
+        return safe ? [safe] : [];
       }
       if (p && p.images && Array.isArray(p.images) && p.images.length > 0) {
-        return p.images.slice(0, 3);
+        return p.images.slice(0, 3).map(u => sanitizeUrl(u)).filter(Boolean);
       }
       if (p && p.imageUrl) {
-        return [p.imageUrl];
+        const safe = sanitizeUrl(p.imageUrl);
+        return safe ? [safe] : [];
       }
       return [];
     };
@@ -2614,10 +2698,11 @@ const App = {
               if (discountPct > 0) discountHTML = `<span class="prod-discount-pct">(${discountPct}% off)</span>`;
             }
 
+            const safeSimColor = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(itemCat.color || '').trim()) ? itemCat.color.trim() : '#f7f7f8';
             return `
-              <button class="pdp-similar-card frameless-card" type="button" data-related-pid="${item.id}" data-related-context="modal">
-                <div class="pdp-similar-img" style="background:${itemCat.color || '#f7f7f8'}">
-                  ${this.productMedia(item, itemCat.color || '#f7f7f8', 'related')}
+              <button class="pdp-similar-card frameless-card" type="button" data-related-pid="${escapeHtml(item.id)}" data-related-context="modal">
+                <div class="pdp-similar-img" style="background:${safeSimColor}">
+                  ${this.productMedia(item, safeSimColor, 'related')}
                   <div class="prod-quickview-overlay">VIEW</div>
                 </div>
                 <div class="pdp-similar-info">
@@ -2636,6 +2721,7 @@ const App = {
 
     // Main image HTML with floating < > switch arrows
     const mainImgSrc = currentGallery[0] || null;
+    const safeModalCatColor = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(cat.color || '').trim()) ? cat.color.trim() : '#f0eef8';
     const arrowsHTML = currentGallery.length > 1 ? `
       <button class="pdp-img-arrow prev" id="pdpImgPrev" type="button" aria-label="Previous photo">‹</button>
       <button class="pdp-img-arrow next" id="pdpImgNext" type="button" aria-label="Next photo">›</button>
@@ -2644,20 +2730,23 @@ const App = {
     const mainImgHTML = mainImgSrc
       ? `<div class="pdp-main-img-wrap" id="pdpMainImgWrap">
           ${arrowsHTML}
-          <img class="pdp-main-img" id="pdpMainImg" src="${mainImgSrc}" alt="${prod.name}">
+          <img class="pdp-main-img" id="pdpMainImg" src="${escapeHtml(mainImgSrc)}" alt="${escapeHtml(prod.name)}">
           <button class="pdp-zoom-badge" id="pdpZoomBadge" type="button" title="View fullscreen">🔍 Fullscreen</button>
         </div>`
-      : `<div class="pdp-main-img-wrap pdp-emoji-wrap" id="pdpMainImgWrap" style="background:${cat.color || '#f0eef8'}">
-          <div class="pdp-emoji-big">${prod.emoji || '📦'}</div>
+      : `<div class="pdp-main-img-wrap pdp-emoji-wrap" id="pdpMainImgWrap" style="background:${safeModalCatColor}">
+          <div class="pdp-emoji-big">${escapeHtml(prod.emoji || '📦')}</div>
         </div>`;
 
     // Photo selection bar BELOW main image
     const thumbnailsHTML = currentGallery.length > 0 ? `
       <div class="pdp-thumbs" id="pdpThumbs" style="${currentGallery.length <= 1 ? 'display:none' : ''}">
-        ${currentGallery.map((img, i) => `
-          <button class="pdp-thumb${i === 0 ? ' active' : ''}" data-index="${i}" data-img="${img}" type="button">
-            <img src="${img}" alt="view ${i+1}">
-          </button>`).join('')}
+        ${currentGallery.map((img, i) => {
+          const safeThumb = escapeHtml(sanitizeUrl(img));
+          return `
+          <button class="pdp-thumb${i === 0 ? ' active' : ''}" data-index="${i}" data-img="${safeThumb}" type="button">
+            <img src="${safeThumb}" alt="view ${i+1}">
+          </button>`;
+        }).join('')}
       </div>` : `<div class="pdp-thumbs" id="pdpThumbs" style="display:none"></div>`;
 
     document.getElementById('modalBody').innerHTML = `
@@ -2676,16 +2765,16 @@ const App = {
           <div class="pdp-sticky-panel">
             <!-- Header -->
             <div class="pdp-meta">
-              <span class="pdp-category">${prod.category || ''}</span>
+              <span class="pdp-category">${escapeHtml(prod.category || '')}</span>
               ${badgeHTML}
             </div>
-            <h1 class="pdp-title">${prod.name}</h1>
-            ${prod.unit ? `<div class="pdp-unit">${prod.unit}</div>` : ''}
+            <h1 class="pdp-title">${escapeHtml(prod.name)}</h1>
+            ${prod.unit ? `<div class="pdp-unit">${escapeHtml(prod.unit)}</div>` : ''}
             ${starsHTML}
 
             <!-- Price -->
             <div class="pdp-price-block">
-              <div class="pdp-price" id="modalPriceDisplay">₹${initPrice}</div>
+              <div class="pdp-price" id="modalPriceDisplay">₹${escapeHtml(initPrice)}</div>
               ${origHTML ? `<div class="pdp-orig-price">${origHTML}</div>` : ''}
               ${discountPct > 0 ? `<span class="pdp-discount-badge">Save ${discountPct}%</span>` : ''}
             </div>
@@ -2717,7 +2806,7 @@ const App = {
               <button class="pdp-btn-secondary" id="modalBuyNowBtn" ${isOutOfStock ? 'disabled' : ''}>
                 ${this.state.cartEnabled !== false ? 'Buy Now' : 'Enquire Now'}
               </button>
-              <button class="pdp-btn-wish ${isWl ? 'active' : ''}" id="modalWishlistBtn" data-pid="${prod.id}" title="${isWl ? 'Remove from Wishlist' : 'Add to Wishlist'}" type="button">
+              <button class="pdp-btn-wish ${isWl ? 'active' : ''}" id="modalWishlistBtn" data-pid="${escapeHtml(prod.id)}" title="${isWl ? 'Remove from Wishlist' : 'Add to Wishlist'}" type="button">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="${isWl ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="2"><path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78l1.06 1.06L12 21.23l7.78-7.78 1.06-1.06a5.5 5.5 0 0 0 0-7.78z"/></svg>
               </button>
             </div>
@@ -2876,10 +2965,13 @@ const App = {
 
           if (thumbsEl) {
             if (currentGallery.length > 1) {
-              thumbsEl.innerHTML = currentGallery.map((img, i) => `
-                <button class="pdp-thumb${i === 0 ? ' active' : ''}" data-index="${i}" data-img="${img}" type="button">
-                  <img src="${img}" alt="view ${i+1}">
-                </button>`).join('');
+              thumbsEl.innerHTML = currentGallery.map((img, i) => {
+                const safeThumb = escapeHtml(sanitizeUrl(img));
+                return `
+                <button class="pdp-thumb${i === 0 ? ' active' : ''}" data-index="${i}" data-img="${safeThumb}" type="button">
+                  <img src="${safeThumb}" alt="view ${i+1}">
+                </button>`;
+              }).join('');
               thumbsEl.style.display = '';
             } else {
               thumbsEl.innerHTML = '';
@@ -3275,45 +3367,54 @@ const Auth = {
         list.innerHTML = '<div class="orders-loading">No orders yet. Start shopping! 🛍</div>';
         return;
       }
+      this._ordersById = {};
+      orders.forEach(o => {
+        if (o && o.id !== undefined) this._ordersById[String(o.id)] = o;
+      });
       list.innerHTML = orders.map(o => {
         const date = new Date(o.createdAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
         const itemsSummary = (o.items || []).map(i => `${i.name} ×${i.qty}`).join(', ');
-        const statusClass = `status-${(o.status || 'pending').toLowerCase()}`;
+        const safeStatusRaw = String(o.status || 'pending');
+        const statusSlug = safeStatusRaw.toLowerCase().replace(/[^a-z0-9_-]/g, '');
+        const statusClass = `status-${statusSlug}`;
+        const statusText = safeStatusRaw.charAt(0).toUpperCase() + safeStatusRaw.slice(1);
         
         // Build tracking button if available
-        const trackingLink = o.trackingId ? (o.trackingId.startsWith('http') ? o.trackingId : `https://www.google.com/search?q=${encodeURIComponent((o.courierName || 'courier') + ' tracking ' + o.trackingId)}`) : '';
-        const trackingBtn = trackingLink ? `
-          <a href="${trackingLink}" target="_blank" class="my-order-track-btn" style="text-decoration:none; padding:6px 12px; border-radius:6px; font-size:0.75rem; font-weight:700; background:var(--p); color:white; border:none; cursor:pointer; margin-right:8px; display:inline-block; transition: all 0.2s;">🚚 Track Order</a>
+        const rawTracking = typeof o.trackingId === 'string' && o.trackingId.trim()
+          ? (o.trackingId.startsWith('http') ? sanitizeUrl(o.trackingId) : `https://www.google.com/search?q=${encodeURIComponent((o.courierName || 'courier') + ' tracking ' + o.trackingId)}`)
+          : '';
+        const trackingBtn = rawTracking ? `
+          <a href="${escapeHtml(rawTracking)}" target="_blank" rel="noopener noreferrer" class="my-order-track-btn" style="text-decoration:none; padding:6px 12px; border-radius:6px; font-size:0.75rem; font-weight:700; background:var(--p); color:white; border:none; cursor:pointer; margin-right:8px; display:inline-block; transition: all 0.2s;">🚚 Track Order</a>
         ` : '';
 
         return `
           <div class="my-order-card">
             <div class="my-order-head">
-              <span class="my-order-id">Order #${o.id}</span>
-              <span class="my-order-date">${date}</span>
+              <span class="my-order-id">Order #${escapeHtml(o.id)}</span>
+              <span class="my-order-date">${escapeHtml(date)}</span>
             </div>
-            <div class="my-order-items">${itemsSummary}</div>
+            <div class="my-order-items">${escapeHtml(itemsSummary)}</div>
             <div class="my-order-footer">
               <span class="my-order-total">₹${Number(o.grandTotal).toLocaleString('en-IN')}</span>
-              <span class="my-order-status ${statusClass}">${(o.status || 'Pending').charAt(0).toUpperCase() + (o.status || 'pending').slice(1)}</span>
+              <span class="my-order-status ${statusClass}">${escapeHtml(statusText)}</span>
               <div style="display: flex; gap: 8px; flex-wrap: wrap; margin-top: 5px; width: 100%; justify-content: flex-end;">
                 ${trackingBtn}
-                <button class="my-order-invoice-btn" data-order-id="${o.id}" data-order='${JSON.stringify(o)}'>📄 Invoice</button>
+                <button class="my-order-invoice-btn" data-order-id="${escapeHtml(o.id)}">📄 Invoice</button>
               </div>
             </div>
           </div>`;
       }).join('');
 
-      // Bind invoice buttons
+      // Bind invoice buttons using in-memory lookup (avoids HTML attribute JSON breakout)
       list.querySelectorAll('.my-order-invoice-btn').forEach(btn => {
         btn.onclick = () => {
-          const order = JSON.parse(btn.dataset.order);
-          Invoice.generate(order);
+          const order = this._ordersById && this._ordersById[String(btn.dataset.orderId)];
+          if (order) Invoice.generate(order);
         };
       });
     } catch (e) {
       if (loading) loading.style.display = 'none';
-      list.innerHTML = `<div class="orders-loading">Could not load orders: ${e.message}</div>`;
+      list.innerHTML = `<div class="orders-loading">Could not load orders: ${escapeHtml(e.message)}</div>`;
     }
   },
 
@@ -3698,7 +3799,7 @@ App.recalculateCheckout = function() {
         <div class="ck-item-left">
           <div class="ck-item-thumb-fallback" style="background: rgba(16, 185, 129, 0.12); color: #059669; border-color: rgba(16, 185, 129, 0.3);">%</div>
           <div class="ck-item-details">
-            <span class="ck-order-item-name" style="color: #059669;">Discount (${c.code})</span>
+            <span class="ck-order-item-name" style="color: #059669;">Discount (${escapeHtml(c.code)})</span>
             <span class="ck-item-qty-tag" style="color: #047857;">Promotion applied</span>
           </div>
         </div>
@@ -3719,21 +3820,23 @@ App.recalculateCheckout = function() {
   const itemsContainer = document.getElementById('ckOrderItems');
   if (itemsContainer) {
     itemsContainer.innerHTML = items.map(i => {
-      const img = (i.images && i.images[0]) || i.image || i.imageUrl || '';
+      const img = sanitizeUrl((i.images && i.images[0]) || i.image || i.imageUrl || '');
+      const safeName = escapeHtml(i.name);
       const thumbHtml = img
-        ? `<img src="${img}" alt="${i.name}" class="ck-item-thumb">`
-        : `<div class="ck-item-thumb-fallback">${(i.name || 'P').charAt(0).toUpperCase()}</div>`;
-      const meta = i.selectedVariant ? i.selectedVariant.name : (i.category || '');
+        ? `<img src="${escapeHtml(img)}" alt="${safeName}" class="ck-item-thumb">`
+        : `<div class="ck-item-thumb-fallback">${escapeHtml((i.name || 'P').charAt(0).toUpperCase())}</div>`;
+      const metaRaw = i.selectedVariant ? (typeof i.selectedVariant === 'object' ? i.selectedVariant.name : i.selectedVariant) : (i.category || '');
+      const meta = escapeHtml(metaRaw);
       return `
         <div class="ck-order-item">
           <div class="ck-item-left">
             ${thumbHtml}
             <div class="ck-item-details">
-              <span class="ck-order-item-name">${i.name}</span>
-              <span class="ck-item-qty-tag">${meta ? meta + ' · ' : ''}Qty: ${i.qty}</span>
+              <span class="ck-order-item-name">${safeName}</span>
+              <span class="ck-item-qty-tag">${meta ? meta + ' · ' : ''}Qty: ${Number(i.qty || 1)}</span>
             </div>
           </div>
-          <span class="ck-order-item-price">₹${(i.price * i.qty).toLocaleString('en-IN')}</span>
+          <span class="ck-order-item-price">₹${(Number(i.price || 0) * Number(i.qty || 1)).toLocaleString('en-IN')}</span>
         </div>
       `;
     }).join('') + promoHTML;

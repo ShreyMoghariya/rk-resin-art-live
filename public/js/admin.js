@@ -1502,16 +1502,17 @@ const Admin = {
     }
 
     const renderSlotsHtml = [1, 2, 3].map(slotNum => {
-      const url = imgList[slotNum - 1] || '';
+      const url = sanitizeUrl(imgList[slotNum - 1] || '');
+      const escUrl = escapeHtml(url);
       const thumb = url
-        ? `<img class="vr-thumb-img-${slotNum}" src="${url}" style="width:34px; height:34px; object-fit:cover; border-radius:4px; border:1px solid var(--border);">`
+        ? `<img class="vr-thumb-img-${slotNum}" src="${escUrl}" style="width:34px; height:34px; object-fit:cover; border-radius:4px; border:1px solid var(--border);">`
         : `<span style="font-size:0.72rem; color:var(--muted)">📷 Angle ${slotNum}</span>`;
       return `
         <div class="vr-slot-box" data-slot="${slotNum}" style="display:inline-flex; align-items:center; gap:4px; background:var(--bg); border:1px dashed var(--border); border-radius:6px; padding:3px 6px;">
           <div class="vr-thumb-wrap-${slotNum}" style="display:flex; align-items:center; justify-content:center; cursor:pointer;" title="Click to upload Angle ${slotNum}">
             ${thumb}
           </div>
-          <input class="vr-image-${slotNum}" type="hidden" value="${url}">
+          <input class="vr-image-${slotNum}" type="hidden" value="${escUrl}">
           <button type="button" class="vr-upload-btn-${slotNum}" style="padding:2px 6px; font-size:0.7rem; border-radius:4px; background:var(--pl); border:1px solid var(--border); color:var(--ink); cursor:pointer;">${url ? 'Change' : '+Upload'}</button>
           ${url ? `<button type="button" class="vr-remove-btn-${slotNum}" style="padding:2px 5px; font-size:0.68rem; border-radius:3px; background:var(--red); color:#fff; border:none; cursor:pointer;" title="Remove Photo ${slotNum}">✕</button>` : ''}
           <input class="vr-file-${slotNum}" type="file" accept="image/jpeg,image/png,image/webp,image/heic,image/heif,.heic,.heif,application/octet-stream" style="display:none">
@@ -1612,8 +1613,9 @@ const Admin = {
 
     if (hiddenInput) hiddenInput.value = url || '';
     if (thumbWrap) {
-      thumbWrap.innerHTML = url
-        ? `<img class="vr-thumb-img-${slotNum}" src="${url}" style="width:34px; height:34px; object-fit:cover; border-radius:4px; border:1px solid var(--border);">`
+      const safeUrl = sanitizeUrl(url || '');
+      thumbWrap.innerHTML = safeUrl
+        ? `<img class="vr-thumb-img-${slotNum}" src="${escapeHtml(safeUrl)}" style="width:34px; height:34px; object-fit:cover; border-radius:4px; border:1px solid var(--border);">`
         : `<span style="font-size:0.72rem; color:var(--muted)">📷 Angle ${slotNum}</span>`;
     }
     if (uploadBtn) uploadBtn.textContent = url ? 'Change' : '+Upload';
@@ -1832,30 +1834,35 @@ const Admin = {
     }
 
     if (!list) return;
-    list.innerHTML = this.data.banners.map((b, idx) => `
+    list.innerHTML = this.data.banners.map((b, idx) => {
+      const desktopSrc = sanitizeUrl(b.imageUrl || b.desktopImageUrl || '');
+      const mobileSrc = sanitizeUrl(b.mobileImageUrl || '');
+      const safeBid = escapeHtml(b.id);
+      return `
       <div class="admin-list-item" style="display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 14px;">
         <div style="display:flex; align-items:center; gap:12px;">
           <!-- 16:9 Desktop Thumbnail -->
           <div class="ali-thumb" style="width: 80px; height: 45px; aspect-ratio:16/9; border-radius: 4px; overflow: hidden; background: #eee; border: 1.5px solid var(--border); flex-shrink:0;">
-            ${(b.imageUrl || b.desktopImageUrl) ? `<img src="${b.imageUrl || b.desktopImageUrl}" style="width:100%; height:100%; object-fit:cover;" alt="Desktop 16:9 Banner">` : '🖥️'}
+            ${desktopSrc ? `<img src="${escapeHtml(desktopSrc)}" style="width:100%; height:100%; object-fit:cover;" alt="Desktop 16:9 Banner">` : '🖥️'}
           </div>
           <!-- 3:4 Mobile Thumbnail -->
           <div class="ali-thumb" style="width: 34px; height: 45px; aspect-ratio:3/4; border-radius: 4px; overflow: hidden; background: #eee; border: 1.5px solid var(--border); flex-shrink:0;">
-            ${b.mobileImageUrl ? `<img src="${b.mobileImageUrl}" style="width:100%; height:100%; object-fit:cover;" alt="Mobile 3:4 Banner">` : `<div style="font-size:0.6rem; color:var(--muted); height:100%; display:flex; align-items:center; justify-content:center; text-align:center;">Auto</div>`}
+            ${mobileSrc ? `<img src="${escapeHtml(mobileSrc)}" style="width:100%; height:100%; object-fit:cover;" alt="Mobile 3:4 Banner">` : `<div style="font-size:0.6rem; color:var(--muted); height:100%; display:flex; align-items:center; justify-content:center; text-align:center;">Auto</div>`}
           </div>
           <div class="ali-info">
-            <div class="ali-name" style="font-weight:700;">Banner #${idx + 1} (ID: ${b.id})</div>
+            <div class="ali-name" style="font-weight:700;">Banner #${idx + 1} (ID: ${safeBid})</div>
             <div class="ali-sub" style="font-size:0.75rem; color:var(--muted); display:flex; gap:6px; flex-wrap:wrap; margin-top:2px;">
               <span style="color:#0f766e; background:#ccfbf1; padding:1px 5px; border-radius:4px; font-weight:600;">16:9 Desktop</span>
-              ${b.mobileImageUrl ? '<span style="color:#1d4ed8; background:#dbeafe; padding:1px 5px; border-radius:4px; font-weight:600;">3:4 Mobile Active</span>' : '<span style="color:#6b7280; background:#f3f4f6; padding:1px 5px; border-radius:4px;">Mobile: Auto Fallback</span>'}
+              ${mobileSrc ? '<span style="color:#1d4ed8; background:#dbeafe; padding:1px 5px; border-radius:4px; font-weight:600;">3:4 Mobile Active</span>' : '<span style="color:#6b7280; background:#f3f4f6; padding:1px 5px; border-radius:4px;">Mobile: Auto Fallback</span>'}
             </div>
           </div>
         </div>
         <div class="ali-actions">
-          <button class="ali-edit" data-edit-bid="${b.id}">Edit</button>
-          <button class="ali-del" data-bid="${b.id}">Delete</button>
+          <button class="ali-edit" data-edit-bid="${safeBid}">Edit</button>
+          <button class="ali-del" data-bid="${safeBid}">Delete</button>
         </div>
-      </div>`).join('') || '<div style="color:var(--muted);font-size:0.82rem;padding:8px">No banners uploaded yet. (Maximum 3)</div>';
+      </div>`;
+    }).join('') || '<div style="color:var(--muted);font-size:0.82rem;padding:8px">No banners uploaded yet. (Maximum 3)</div>';
 
     list.querySelectorAll('[data-edit-bid]').forEach(btn => {
       btn.onclick = () => {
@@ -1886,23 +1893,26 @@ const Admin = {
     const list = document.getElementById('adminNavList');
     if (!list) return;
 
-    list.innerHTML = this.data.nav.map(n => `
-      <div class="admin-list-item draggable-item" draggable="true" data-nid="${n.id}" style="cursor: default;">
+    list.innerHTML = this.data.nav.map(n => {
+      const safeNid = escapeHtml(n.id);
+      return `
+      <div class="admin-list-item draggable-item" draggable="true" data-nid="${safeNid}" style="cursor: default;">
         <div class="drag-handle" title="Hold and drag to reorder position" style="cursor: grab; padding: 6px 8px; color: var(--muted); font-size: 1.25rem; display: flex; align-items: center; user-select: none;">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.8"/><circle cx="15" cy="6" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="18" r="1.8"/><circle cx="15" cy="18" r="1.8"/></svg>
         </div>
         <div class="ali-dot" style="background:${n.featured ? 'var(--red)' : 'var(--pl)'}"></div>
         <div class="ali-info">
-          <div class="ali-name" style="font-weight:700;">${n.label}</div>
-          <div class="ali-sub">Row ${n.row}${n.featured ? ' · Featured' : ''}</div>
+          <div class="ali-name" style="font-weight:700;">${escapeHtml(n.label)}</div>
+          <div class="ali-sub">Row ${escapeHtml(n.row)}${n.featured ? ' · Featured' : ''}</div>
         </div>
         <div class="ali-actions" style="display:flex; align-items:center; gap:6px;">
-          <button class="ali-reorder-btn" data-nav-up="${n.id}" title="Move Up" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; background:var(--surface); border:1px solid var(--border); cursor:pointer;">▲</button>
-          <button class="ali-reorder-btn" data-nav-down="${n.id}" title="Move Down" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; background:var(--surface); border:1px solid var(--border); cursor:pointer;">▼</button>
-          <button class="ali-edit" data-edit-nid="${n.id}">Edit</button>
-          <button class="ali-del" data-nid="${n.id}">Delete</button>
+          <button class="ali-reorder-btn" data-nav-up="${safeNid}" title="Move Up" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; background:var(--surface); border:1px solid var(--border); cursor:pointer;">▲</button>
+          <button class="ali-reorder-btn" data-nav-down="${safeNid}" title="Move Down" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; background:var(--surface); border:1px solid var(--border); cursor:pointer;">▼</button>
+          <button class="ali-edit" data-edit-nid="${safeNid}">Edit</button>
+          <button class="ali-del" data-nid="${safeNid}">Delete</button>
         </div>
-      </div>`).join('') || '<div style="color:var(--muted);font-size:0.82rem;padding:8px">No links yet.</div>';
+      </div>`;
+    }).join('') || '<div style="color:var(--muted);font-size:0.82rem;padding:8px">No links yet.</div>';
 
     // Edit and Delete
     list.querySelectorAll('[data-edit-nid]').forEach(btn => {
@@ -1970,22 +1980,26 @@ const Admin = {
     const list = document.getElementById('adminCatList');
     if (!list) return;
 
-    list.innerHTML = this.data.categories.map(c => `
-      <div class="admin-list-item draggable-item" draggable="true" data-cat-id="${c.id}" style="cursor: default;">
+    list.innerHTML = this.data.categories.map(c => {
+      const safeCid = escapeHtml(c.id);
+      const safeColor = /^#[0-9a-fA-F]{3,8}$|^rgba?\([0-9.,\s]+\)$/.test(String(c.color || '').trim()) ? c.color.trim() : 'var(--pl)';
+      return `
+      <div class="admin-list-item draggable-item" draggable="true" data-cat-id="${safeCid}" style="cursor: default;">
         <div class="drag-handle" title="Hold and drag to reorder position (first, last, or any position)" style="cursor: grab; padding: 6px 8px; color: var(--muted); font-size: 1.25rem; display: flex; align-items: center; user-select: none;">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><circle cx="9" cy="6" r="1.8"/><circle cx="15" cy="6" r="1.8"/><circle cx="9" cy="12" r="1.8"/><circle cx="15" cy="12" r="1.8"/><circle cx="9" cy="18" r="1.8"/><circle cx="15" cy="18" r="1.8"/></svg>
         </div>
-        <div class="ali-dot" style="background:${c.color || 'var(--pl)'}"></div>
+        <div class="ali-dot" style="background:${safeColor}"></div>
         <div class="ali-info">
-          <div class="ali-name" style="font-weight:700;">${c.emoji} ${c.name}</div>
+          <div class="ali-name" style="font-weight:700;">${escapeHtml(c.emoji)} ${escapeHtml(c.name)}</div>
         </div>
         <div class="ali-actions" style="display:flex; align-items:center; gap:6px;">
-          <button class="ali-reorder-btn" data-cat-up="${c.id}" title="Move Up" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; background:var(--surface); border:1px solid var(--border); cursor:pointer;">▲</button>
-          <button class="ali-reorder-btn" data-cat-down="${c.id}" title="Move Down" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; background:var(--surface); border:1px solid var(--border); cursor:pointer;">▼</button>
-          <button class="ali-edit" data-edit-cid="${c.id}">Edit</button>
-          <button class="ali-del" data-cid="${c.id}">Delete</button>
+          <button class="ali-reorder-btn" data-cat-up="${safeCid}" title="Move Up" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; background:var(--surface); border:1px solid var(--border); cursor:pointer;">▲</button>
+          <button class="ali-reorder-btn" data-cat-down="${safeCid}" title="Move Down" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; background:var(--surface); border:1px solid var(--border); cursor:pointer;">▼</button>
+          <button class="ali-edit" data-edit-cid="${safeCid}">Edit</button>
+          <button class="ali-del" data-cid="${safeCid}">Delete</button>
         </div>
-      </div>`).join('') || '<div style="color:var(--muted);font-size:0.82rem;padding:8px">No categories.</div>';
+      </div>`;
+    }).join('') || '<div style="color:var(--muted);font-size:0.82rem;padding:8px">No categories.</div>';
 
     // Edit and Delete
     list.querySelectorAll('[data-edit-cid]').forEach(btn => {
@@ -2138,7 +2152,7 @@ const Admin = {
       sel.innerHTML = '<option value="">-- No Categories Created Yet --</option>';
       return;
     }
-    sel.innerHTML = cats.map(c => `<option value="${c.name}">${c.emoji || '✨'} ${c.name}</option>`).join('');
+    sel.innerHTML = cats.map(c => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.emoji || '✨')} ${escapeHtml(c.name)}</option>`).join('');
     if (currentVal) {
       const match = Array.from(sel.options).find(o => 
         o.value.toLowerCase() === currentVal.toLowerCase() || 
@@ -2360,28 +2374,31 @@ const Admin = {
       const isOut = Number(p.stock) === 0;
       const stockBadge = isOut 
         ? '<span style="color:#dc2626;background:#fee2e2;padding:1px 6px;border-radius:4px;font-size:0.7rem;font-weight:700;">Out of Stock</span>'
-        : `<span style="color:#059669;background:#d1fae5;padding:1px 6px;border-radius:4px;font-size:0.7rem;font-weight:700;">Stock: ${p.stock}</span>`;
+        : `<span style="color:#059669;background:#d1fae5;padding:1px 6px;border-radius:4px;font-size:0.7rem;font-weight:700;">Stock: ${Number(p.stock)}</span>`;
 
       const badgeHtml = p.badge 
         ? `<span style="background:var(--pl);color:var(--p);padding:1px 6px;border-radius:4px;font-size:0.68rem;font-weight:700;margin-left:4px;">${escapeHtml(p.badge)}</span>` 
         : '';
 
       const originalPriceHtml = (p.originalPrice && Number(p.originalPrice) > Number(p.price))
-        ? `<span style="text-decoration:line-through;color:var(--muted);font-size:0.75rem;margin-left:4px;">₹${p.originalPrice}</span>`
+        ? `<span style="text-decoration:line-through;color:var(--muted);font-size:0.75rem;margin-left:4px;">₹${escapeHtml(p.originalPrice)}</span>`
         : '';
 
+      const safeThumb = sanitizeUrl(p.imageUrl || '');
+      const safePid = escapeHtml(p.id);
+
       return `
-      <div class="admin-list-item" data-item-pid="${p.id}">
+      <div class="admin-list-item" data-item-pid="${safePid}">
         <div class="ali-thumb" style="background:var(--pl)">
-          ${p.imageUrl ? `<img src="${p.imageUrl}" alt="${escapeHtml(p.name)}">` : (p.emoji || '📦')}
+          ${safeThumb ? `<img src="${escapeHtml(safeThumb)}" alt="${escapeHtml(p.name)}">` : escapeHtml(p.emoji || '📦')}
         </div>
         <div class="ali-info">
-          <div class="ali-name">${p.emoji || '📦'} ${escapeHtml(p.name)} ${badgeHtml}</div>
-          <div class="ali-sub">${escapeHtml(p.category || 'General')} · <span style="font-weight:700;color:var(--p)">₹${p.price}</span>${originalPriceHtml} · ${stockBadge}</div>
+          <div class="ali-name">${escapeHtml(p.emoji || '📦')} ${escapeHtml(p.name)} ${badgeHtml}</div>
+          <div class="ali-sub">${escapeHtml(p.category || 'General')} · <span style="font-weight:700;color:var(--p)">₹${escapeHtml(p.price)}</span>${originalPriceHtml} · ${stockBadge}</div>
         </div>
         <div class="ali-actions">
-          <button class="ali-edit" data-edit-pid="${p.id}">Edit</button>
-          <button class="ali-del" data-pid="${p.id}">Delete</button>
+          <button class="ali-edit" data-edit-pid="${safePid}">Edit</button>
+          <button class="ali-del" data-pid="${safePid}">Delete</button>
         </div>
       </div>`;
     }).join('');
@@ -2462,13 +2479,13 @@ const Admin = {
       }
 
       return `
-      <div class="order-card" data-oid="${o.id}">
+      <div class="order-card" data-oid="${escapeHtml(o.id)}">
         <div class="order-head">
           <div>
-            <span class="order-id">Order #${o.id}</span>
-            <span class="order-status-badge ${statusClass(o.status)}" style="margin-left:8px">${(o.status || 'Pending').charAt(0).toUpperCase() + (o.status || 'pending').slice(1)}</span>
+            <span class="order-id">Order #${escapeHtml(o.id)}</span>
+            <span class="order-status-badge ${escapeHtml(statusClass(o.status))}" style="margin-left:8px">${escapeHtml((o.status || 'Pending').charAt(0).toUpperCase() + (o.status || 'pending').slice(1))}</span>
             ${paymentBadgeHtml}
-            <div class="order-date">${date}</div>
+            <div class="order-date">${escapeHtml(date)}</div>
           </div>
         </div>
         <div class="order-customer">👤 <strong>${escapeHtml(fullName)}</strong> | 📞 ${escapeHtml(c.phone || '—')} | ${escapeHtml(c.city || '')}</div>
@@ -2479,8 +2496,8 @@ const Admin = {
               <strong>⚡ UPI Transaction ID / UTR:</strong> 
               <code style="font-family: monospace; font-weight: 800; color: #6d28d9; background: #fff; padding: 2px 6px; border-radius: 4px; border: 1px solid rgba(124,58,237,0.2);">${escapeHtml(o.upiTransactionId || 'None provided')}</code>
             </div>
-            ${o.upiProofUrl ? `
-              <a href="${escapeHtml(o.upiProofUrl)}" target="_blank" style="display: inline-flex; align-items: center; gap: 4px; background: #7c3aed; color: #ffffff; padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 0.75rem; text-decoration: none;">
+            ${sanitizeUrl(o.upiProofUrl || '') ? `
+              <a href="${escapeHtml(sanitizeUrl(o.upiProofUrl))}" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; gap: 4px; background: #7c3aed; color: #ffffff; padding: 4px 10px; border-radius: 6px; font-weight: 700; font-size: 0.75rem; text-decoration: none;">
                 📸 View Payment Screenshot
               </a>
             ` : '<span style="font-size:0.75rem;color:var(--muted)">No screenshot attached</span>'}
@@ -2493,19 +2510,19 @@ const Admin = {
           <div style="display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 8px;">
             <div style="flex: 1; min-width: 130px;">
               <label style="font-size: 0.7rem; font-weight: bold; color: var(--muted); display: block; margin-bottom: 3px;">Courier Name</label>
-              <input type="text" class="admin-input order-courier-name" data-oid="${o.id}" value="${escapeHtml(o.courierName || '')}" placeholder="e.g. Delhivery, DTDC" style="padding: 6px 10px; font-size: 0.8rem; height: 32px; width: 100%; box-sizing: border-box;">
+              <input type="text" class="admin-input order-courier-name" data-oid="${escapeHtml(o.id)}" value="${escapeHtml(o.courierName || '')}" placeholder="e.g. Delhivery, DTDC" style="padding: 6px 10px; font-size: 0.8rem; height: 32px; width: 100%; box-sizing: border-box;">
             </div>
             <div style="flex: 1; min-width: 150px;">
               <label style="font-size: 0.7rem; font-weight: bold; color: var(--muted); display: block; margin-bottom: 3px;">Tracking ID / URL</label>
-              <input type="text" class="admin-input order-tracking-id" data-oid="${o.id}" value="${escapeHtml(o.trackingId || '')}" placeholder="e.g. 1234567890" style="padding: 6px 10px; font-size: 0.8rem; height: 32px; width: 100%; box-sizing: border-box;">
+              <input type="text" class="admin-input order-tracking-id" data-oid="${escapeHtml(o.id)}" value="${escapeHtml(o.trackingId || '')}" placeholder="e.g. 1234567890" style="padding: 6px 10px; font-size: 0.8rem; height: 32px; width: 100%; box-sizing: border-box;">
             </div>
           </div>
           <div style="display: flex; gap: 8px; flex-wrap: wrap; justify-content: flex-end;">
-            <button class="order-shipping-notify-btn" data-notify-oid="${o.id}" style="padding: 6px 12px; font-size: 0.75rem; font-weight: bold; border-radius: 6px; background: #0369a1; color: white; border: none; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 4px;">
+            <button class="order-shipping-notify-btn" data-notify-oid="${escapeHtml(o.id)}" style="padding: 6px 12px; font-size: 0.75rem; font-weight: bold; border-radius: 6px; background: #0369a1; color: white; border: none; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 4px;">
               🚚 Email Courier Info
             </button>
             ${hasPhone
-              ? `<button class="order-shipping-wa-btn" data-wa-oid="${o.id}" style="padding: 6px 12px; font-size: 0.75rem; font-weight: bold; border-radius: 6px; background: #15803d; color: white; border: none; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 4px;">📲 WhatsApp Courier Info</button>`
+              ? `<button class="order-shipping-wa-btn" data-wa-oid="${escapeHtml(o.id)}" style="padding: 6px 12px; font-size: 0.75rem; font-weight: bold; border-radius: 6px; background: #15803d; color: white; border: none; cursor: pointer; transition: all 0.2s; display: inline-flex; align-items: center; gap: 4px;">📲 WhatsApp Courier Info</button>`
               : ''
             }
           </div>
@@ -2514,16 +2531,16 @@ const Admin = {
         <div class="order-footer">
           <span class="order-total">₹${Number(o.grandTotal).toLocaleString('en-IN')}</span>
           <div class="order-actions">
-            <select class="order-status-select" data-oid="${o.id}">
+            <select class="order-status-select" data-oid="${escapeHtml(o.id)}">
               <option value="pending" ${o.status === 'pending' ? 'selected' : ''}>Pending</option>
               <option value="confirmed" ${o.status === 'confirmed' ? 'selected' : ''}>Confirmed</option>
               <option value="shipped" ${o.status === 'shipped' ? 'selected' : ''}>Shipped</option>
               <option value="delivered" ${o.status === 'delivered' ? 'selected' : ''}>Delivered</option>
               <option value="cancelled" ${o.status === 'cancelled' ? 'selected' : ''}>Cancelled</option>
             </select>
-            <button class="order-save-btn" data-save-oid="${o.id}">💾 Save</button>
+            <button class="order-save-btn" data-save-oid="${escapeHtml(o.id)}">💾 Save</button>
             ${hasPhone
-              ? `<a class="order-notify-btn" href="${waLink}" target="_blank">📲 Notify Customer</a>`
+              ? `<a class="order-notify-btn" href="${escapeHtml(waLink)}" target="_blank" rel="noopener noreferrer">📲 Notify Customer</a>`
               : `<button class="order-notify-btn" disabled style="opacity:0.4;cursor:default" title="No phone number">📲 No Phone</button>`
             }
           </div>
@@ -3294,7 +3311,7 @@ Admin.renderReviews = async function() {
       };
     });
   } catch (e) {
-    list.innerHTML = `<div style="padding:16px;color:var(--red)">Error: ${e.message}</div>`;
+    list.innerHTML = `<div style="padding:16px;color:var(--red)">Error: ${escapeHtml(e.message)}</div>`;
   }
 };
 
@@ -3337,12 +3354,12 @@ Admin.renderCoupons = async function() {
         <tbody>
           ${coupons.map(c => `
             <tr style="border-bottom:1px solid var(--border);">
-              <td style="padding:10px; font-weight:bold; color:var(--p);">${c.code}</td>
+              <td style="padding:10px; font-weight:bold; color:var(--p);">${escapeHtml(c.code)}</td>
               <td style="padding:10px;">${c.type === 'percentage' ? 'Percentage (%)' : 'Fixed Amount (₹)'}</td>
-              <td style="padding:10px; font-weight:bold;">${c.type === 'percentage' ? `${c.value}%` : `₹${c.value}`}</td>
-              <td style="padding:10px;">₹${c.minPurchase || 0}</td>
+              <td style="padding:10px; font-weight:bold;">${c.type === 'percentage' ? `${escapeHtml(c.value)}%` : `₹${escapeHtml(c.value)}`}</td>
+              <td style="padding:10px;">₹${escapeHtml(c.minPurchase || 0)}</td>
               <td style="padding:10px; text-align:right;">
-                <button class="arc-delete btn-delete-coupon" data-cid="${c.id}" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; font-weight:bold; background:#fee2e2; color:#b91c1c; border:none; cursor:pointer; transition:all 0.2s;">Delete</button>
+                <button class="arc-delete btn-delete-coupon" data-cid="${escapeHtml(c.id)}" style="padding:4px 8px; font-size:0.75rem; border-radius:6px; font-weight:bold; background:#fee2e2; color:#b91c1c; border:none; cursor:pointer; transition:all 0.2s;">Delete</button>
               </td>
             </tr>
           `).join('')}
@@ -3469,11 +3486,11 @@ Admin.renderAnalytics = async function() {
       } else {
         loginList.innerHTML = logins.slice(0, 10).map(l => `
           <tr style="border-bottom: 1px solid var(--border);">
-            <td style="padding: 8px 10px; font-size: 0.78rem; color: var(--muted);">${l.timestamp ? new Date(l.timestamp).toLocaleString('en-IN') : '—'}</td>
-            <td style="padding: 8px 10px; font-weight: 700;">${l.email || 'Admin'}</td>
-            <td style="padding: 8px 10px;"><span style="background: var(--pl); color: var(--p); padding: 2px 6px; border-radius: 4px; font-size: 0.72rem; font-weight: 700;">${l.role || 'Admin'}</span></td>
-            <td style="padding: 8px 10px; font-family: monospace; font-size: 0.78rem;">${l.ip || '—'}</td>
-            <td style="padding: 8px 10px; font-size: 0.78rem; color: var(--muted);">${l.location || '—'}</td>
+            <td style="padding: 8px 10px; font-size: 0.78rem; color: var(--muted);">${l.timestamp ? escapeHtml(new Date(l.timestamp).toLocaleString('en-IN')) : '—'}</td>
+            <td style="padding: 8px 10px; font-weight: 700;">${escapeHtml(l.email || 'Admin')}</td>
+            <td style="padding: 8px 10px;"><span style="background: var(--pl); color: var(--p); padding: 2px 6px; border-radius: 4px; font-size: 0.72rem; font-weight: 700;">${escapeHtml(l.role || 'Admin')}</span></td>
+            <td style="padding: 8px 10px; font-family: monospace; font-size: 0.78rem;">${escapeHtml(l.ip || '—')}</td>
+            <td style="padding: 8px 10px; font-size: 0.78rem; color: var(--muted);">${escapeHtml(l.location || '—')}</td>
           </tr>
         `).join('');
       }
@@ -3565,7 +3582,7 @@ Admin.renderSecurityThreats = function(data) {
       const sortedLogs = [...logs].reverse();
       secList.innerHTML = sortedLogs.slice(0, 30).map(l => {
         const isBanned = blockedIps.includes(l.ip);
-        const sev = (l.severity || 'MEDIUM').toUpperCase();
+        const sev = String(l.severity || 'MEDIUM').toUpperCase();
         let sevClass = 'threat-sev-medium';
         if (sev === 'CRITICAL') sevClass = 'threat-sev-critical';
         else if (sev === 'HIGH') sevClass = 'threat-sev-high';
@@ -3582,26 +3599,27 @@ Admin.renderSecurityThreats = function(data) {
           locationDisplay = parts.length > 0 ? parts.join(', ') : 'Local / Unknown';
         }
 
+        const safeIp = escapeHtml(l.ip || '—');
         return `
           <tr style="border-bottom: 1px solid var(--border);">
             <td style="padding: 8px 10px;">
-              <span class="threat-sev-pill ${sevClass}">${sev}</span>
+              <span class="threat-sev-pill ${sevClass}">${escapeHtml(sev)}</span>
             </td>
             <td style="padding: 8px 10px; font-weight: 700; color: var(--ink); font-size: 0.76rem;">
-              ${l.type || 'PROBE'}
+              ${escapeHtml(l.type || 'PROBE')}
             </td>
             <td style="padding: 8px 10px;">
-              <div style="font-weight: 600; color: var(--ink); font-family: monospace; font-size: 0.74rem;">${l.target || l.message || '—'}</div>
-              <div style="color: var(--muted); font-size: 0.7rem; margin-top: 1px;">${l.message || ''}</div>
+              <div style="font-weight: 600; color: var(--ink); font-family: monospace; font-size: 0.74rem;">${escapeHtml(l.target || l.message || '—')}</div>
+              <div style="color: var(--muted); font-size: 0.7rem; margin-top: 1px;">${escapeHtml(l.message || '')}</div>
             </td>
             <td style="padding: 8px 10px;">
-              <div style="font-family: monospace; font-weight: 700; color: var(--ink);">${l.ip || '—'}</div>
-              <div style="color: var(--muted); font-size: 0.7rem;">${locationDisplay} · ${dateStr} ${timeStr}</div>
+              <div style="font-family: monospace; font-weight: 700; color: var(--ink);">${safeIp}</div>
+              <div style="color: var(--muted); font-size: 0.7rem;">${escapeHtml(locationDisplay)} · ${escapeHtml(dateStr)} ${escapeHtml(timeStr)}</div>
             </td>
             <td style="padding: 8px 10px; text-align: right;">
               ${isBanned
-                ? `<button class="threat-unban-btn unblock-ip-btn" data-ip="${l.ip}">Unban</button>`
-                : `<button class="threat-ban-btn ban-row-btn" data-ip="${l.ip}">Ban IP</button>`}
+                ? `<button class="threat-unban-btn unblock-ip-btn" data-ip="${safeIp}">Unban</button>`
+                : `<button class="threat-ban-btn ban-row-btn" data-ip="${safeIp}">Ban IP</button>`}
             </td>
           </tr>
         `;

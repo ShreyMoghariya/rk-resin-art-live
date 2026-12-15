@@ -89,6 +89,7 @@ const fs = require('fs');
 const path = require('path');
 const Razorpay = require('razorpay');
 const crypto = require('crypto');
+const net = require('net');
 const nodemailer = require('nodemailer');
 const geoip = require('geoip-lite');
 const rateLimit = require('express-rate-limit');
@@ -127,18 +128,108 @@ if (!fs.existsSync(DB_BACKUP_DIR)) {
   fs.mkdirSync(DB_BACKUP_DIR, { recursive: true });
 }
 
+// ── Shared Security Helpers ─────────────────────────────────
+function escapeHtml(value) {
+  if (value === null || value === undefined) return '';
+  return String(value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeSafeUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  // Allow clean single-slash relative site paths (disallow protocol-relative //evil.com)
+  if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
+    return /[\r\n<>"'`]/.test(trimmed) ? '' : trimmed;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+      return trimmed;
+    }
+  } catch {}
+  return '';
+}
+
+function safeStringEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const da = crypto.createHash('sha256').update(a).digest();
+  const db = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(da, db);
+}
+
+const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function stripUnsafeKeys(obj) {
+  if (Array.isArray(obj)) return obj.map(stripUnsafeKeys);
+  if (!obj || typeof obj !== 'object') return obj;
+  const clean = {};
+  for (const key of Object.keys(obj)) {
+    if (FORBIDDEN_KEYS.has(key)) continue;
+    clean[key] = stripUnsafeKeys(obj[key]);
+  }
+  return clean;
+}
+
+function pickFields(obj, allowedKeys) {
+  const out = {};
+  if (!obj || typeof obj !== 'object') return out;
+  for (const key of allowedKeys) {
+    if (Object.prototype.hasOwnProperty.call(obj, key) && !FORBIDDEN_KEYS.has(key)) {
+      out[key] = stripUnsafeKeys(obj[key]);
+    }
+  }
+  return out;
+}
+
+function hasValidImageMagicBytes(filePath) {
+  try {
+    const fd = fs.openSync(filePath, 'r');
+    const buf = Buffer.alloc(16);
+    const bytesRead = fs.readSync(fd, buf, 0, 16, 0);
+    fs.closeSync(fd);
+    if (bytesRead < 8) return false;
+    const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+    const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+    const isWebp = bytesRead >= 12 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WEBP';
+    const isFtyp = bytesRead >= 12 && buf.toString('ascii', 4, 8) === 'ftyp';
+    const ftypBrand = isFtyp ? buf.toString('ascii', 8, 12).toLowerCase() : '';
+    const isHeic = isFtyp && ['heic', 'heix', 'hevc', 'hevx', 'mif1', 'msf1', 'heif'].includes(ftypBrand);
+    return isJpeg || isPng || isWebp || isHeic;
+  } catch {
+    return false;
+  }
+}
+
+const pendingPaymentOrders = new Map(); // razorpay_order_id -> { amountPaisa, currency, createdAt }
+function trackPendingPaymentOrder(orderId, amountPaisa, currency = 'INR') {
+  const now = Date.now();
+  for (const [id, entry] of pendingPaymentOrders.entries()) {
+    if (now - entry.createdAt > 2 * 60 * 60 * 1000) pendingPaymentOrders.delete(id);
+  }
+  pendingPaymentOrders.set(orderId, { amountPaisa, currency, createdAt: now });
+}
+
 let cachedJwtSecret = null;
+let ephemeralJwtSecret = null;
+function resetCachedJwtSecret() {
+  cachedJwtSecret = null;
+}
 function getJwtSecret() {
-  if (process.env.JWT_SECRET && process.env.JWT_SECRET !== 'rk-resin-art-secret-2024') {
+  if (process.env.JWT_SECRET && process.env.JWT_SECRET !== 'rk-resin-art-secret-2024' && process.env.JWT_SECRET.length >= 16) {
     return process.env.JWT_SECRET;
   }
   if (cachedJwtSecret) return cachedJwtSecret;
   try {
-    if (typeof readDB === 'function') {
+    if (typeof readDB === 'function' && fs.existsSync(DB_PATH)) {
       const db = readDB();
       if (db) {
         db.settings = db.settings || {};
-        if (!db.settings.jwtSecret) {
+        if (!db.settings.jwtSecret || db.settings.jwtSecret === 'rk-resin-art-secret-2024') {
           db.settings.jwtSecret = crypto.randomBytes(32).toString('hex');
           if (typeof writeDB === 'function') writeDB(db);
         }
@@ -147,9 +238,11 @@ function getJwtSecret() {
       }
     }
   } catch (e) {}
-  return process.env.JWT_SECRET || 'rk-resin-art-secret-2024';
+  if (!ephemeralJwtSecret) {
+    ephemeralJwtSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralJwtSecret;
 }
-const JWT_SECRET = getJwtSecret();
 
 // Initialize Razorpay SDK helper dynamically
 function getRazorpayClient() {
@@ -302,23 +395,31 @@ async function sendAdminEmailNotification(order) {
     // Force admin notification to go to rinkupatel3495@gmail.com as requested
     const adminEmail = 'rinkupatel3495@gmail.com';
     const customer = order.customer || {};
-    const fullName = `${customer.firstName || ''} ${customer.lastName || ''}`.trim() || 'Valued Customer';
-    const fullAddress = [customer.address, customer.city, customer.pin].filter(Boolean).join(', ') || 'No Address Provided';
+    const fullName = escapeHtml(`${customer.firstName || ''} ${customer.lastName || ''}`.trim() || 'Valued Customer');
+    const fullAddress = escapeHtml([customer.address, customer.city, customer.pin].filter(Boolean).join(', ') || 'No Address Provided');
+    const safePhone = escapeHtml(customer.phone || 'N/A');
+    const safeEmail = escapeHtml(customer.email || 'N/A');
+    const safePaymentId = escapeHtml(order.paymentId || '');
+    const safeUpiTx = escapeHtml(order.upiTransactionId || '');
+    const rawProofUrl = sanitizeSafeUrl(order.upiProofUrl || '');
+    const baseSiteUrl = process.env.RENDER_EXTERNAL_URL || 'https://rkresinart.com';
+    const fullProofUrl = rawProofUrl.startsWith('/') ? `${baseSiteUrl.replace(/\/$/, '')}${rawProofUrl}` : rawProofUrl;
+    const safeProofUrl = escapeHtml(fullProofUrl);
 
     // Format order items table rows
     let itemsHTML = '';
     (order.items || []).forEach((item, index) => {
       const rowBg = index % 2 === 0 ? '#ffffff' : '#f8fafc';
-      const amount = item.price * item.qty;
+      const amount = Number(item.price || 0) * Number(item.qty || 1);
       itemsHTML += `
         <tr style="background-color: ${rowBg};">
           <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b;">${index + 1}</td>
           <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b; font-weight: bold;">
-            ${item.name}
-            <div style="font-size: 11px; color: #64748b; font-weight: normal; margin-top: 2px;">Category: ${item.category || 'Product'}</div>
+            ${escapeHtml(item.name)}
+            <div style="font-size: 11px; color: #64748b; font-weight: normal; margin-top: 2px;">Category: ${escapeHtml(item.category || 'Product')}</div>
           </td>
-          <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b; text-align: center;">${item.qty}</td>
-          <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b; text-align: right;">₹${Number(item.price).toLocaleString('en-IN')}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b; text-align: center;">${Number(item.qty || 1)}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b; text-align: right;">₹${Number(item.price || 0).toLocaleString('en-IN')}</td>
           <td style="padding: 10px; border-bottom: 1px solid #e2e8f0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b; text-align: right; font-weight: bold;">₹${amount.toLocaleString('en-IN')}</td>
         </tr>
       `;
@@ -332,7 +433,7 @@ async function sendAdminEmailNotification(order) {
 
     if (isOnline) {
       paymentBadge = `<span style="background-color: #d1fae5; color: #065f46; padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: bold;">💳 PAID (Razorpay)</span>`;
-      paymentIdRow = `<p style="margin: 4px 0 0 0; font-family: Helvetica, Arial, sans-serif; font-size: 13px; color: #64748b;"><strong>Razorpay Payment ID:</strong> ${order.paymentId}</p>`;
+      paymentIdRow = `<p style="margin: 4px 0 0 0; font-family: Helvetica, Arial, sans-serif; font-size: 13px; color: #64748b;"><strong>Razorpay Payment ID:</strong> ${safePaymentId}</p>`;
     } else if (isUpi) {
       paymentBadge = `<span style="background-color: #ede9fe; color: #5b21b6; padding: 4px 10px; border-radius: 9999px; font-size: 12px; font-weight: bold;">UPI PAYMENT - VERIFY REQUIRED</span>`;
       paymentIdRow = `
@@ -341,7 +442,7 @@ async function sendAdminEmailNotification(order) {
           <table style="font-family: Helvetica, Arial, sans-serif; font-size: 13px; color: #1e293b; width: 100%; border-collapse: collapse;">
             <tr>
               <td style="padding: 3px 0; font-weight: bold; width: 40%;">UPI Transaction ID / UTR:</td>
-              <td style="padding: 3px 0; font-family: monospace; letter-spacing: 0.5px; color: ${order.upiTransactionId ? '#0f766e' : '#dc2626'}; font-weight: bold;">${order.upiTransactionId || 'NOT PROVIDED - check screenshot'}</td>
+              <td style="padding: 3px 0; font-family: monospace; letter-spacing: 0.5px; color: ${safeUpiTx ? '#0f766e' : '#dc2626'}; font-weight: bold;">${safeUpiTx || 'NOT PROVIDED - check screenshot'}</td>
             </tr>
             <tr>
               <td style="padding: 3px 0; font-weight: bold;">Amount to verify:</td>
@@ -349,17 +450,17 @@ async function sendAdminEmailNotification(order) {
             </tr>
             <tr>
               <td style="padding: 3px 0; font-weight: bold;">Screenshot uploaded:</td>
-              <td style="padding: 3px 0; color: ${order.upiProofUrl ? '#065f46' : '#dc2626'}; font-weight: bold;">${order.upiProofUrl ? 'YES - attached below' : 'NOT UPLOADED'}</td>
+              <td style="padding: 3px 0; color: ${safeProofUrl ? '#065f46' : '#dc2626'}; font-weight: bold;">${safeProofUrl ? 'YES - attached below' : 'NOT UPLOADED'}</td>
             </tr>
           </table>
-          ${order.upiProofUrl ? `
+          ${safeProofUrl ? `
             <div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed #fde047;">
               <p style="margin: 0 0 8px 0; font-family: Helvetica, Arial, sans-serif; font-size: 12px; color: #713f12; font-weight: bold;">Payment Screenshot (verify UTR & amount match):</p>
-              <a href="${order.upiProofUrl}" target="_blank" style="display: inline-block;">
-                <img src="${order.upiProofUrl}" alt="Payment Screenshot" style="max-width: 280px; max-height: 180px; border-radius: 6px; border: 1.5px solid #e2e8f0; object-fit: contain; display: block;">
+              <a href="${safeProofUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block;">
+                <img src="${safeProofUrl}" alt="Payment Screenshot" style="max-width: 280px; max-height: 180px; border-radius: 6px; border: 1.5px solid #e2e8f0; object-fit: contain; display: block;">
               </a>
               <p style="margin: 6px 0 0 0; font-family: Helvetica, Arial, sans-serif; font-size: 11px; color: #64748b;">
-                <a href="${order.upiProofUrl}" target="_blank" style="color: #7c3aed; text-decoration: underline;">Open full screenshot</a>
+                <a href="${safeProofUrl}" target="_blank" rel="noopener noreferrer" style="color: #7c3aed; text-decoration: underline;">Open full screenshot</a>
               </p>
             </div>
           ` : '<p style="margin: 8px 0 0 0; font-family: Helvetica, Arial, sans-serif; font-size: 12px; color: #dc2626;">No screenshot was uploaded. Contact customer to send proof before shipping.</p>'}
@@ -401,7 +502,7 @@ async function sendAdminEmailNotification(order) {
                           <div style="background-color: #f8fafc; border-radius: 8px; padding: 15px; border: 1px solid #f1f5f9;">
                             <p style="margin: 0 0 8px 0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b;"><strong>Payment Mode:</strong> ${paymentBadge}</p>
                             ${paymentIdRow}
-                            <p style="margin: 4px 0 0 0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b;"><strong>Order Status:</strong> <span style="text-transform: uppercase; font-weight: bold; color: ${isOnline ? '#0f766e' : '#475569'};">${order.status}</span></p>
+                            <p style="margin: 4px 0 0 0; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #1e293b;"><strong>Order Status:</strong> <span style="text-transform: uppercase; font-weight: bold; color: ${isOnline ? '#0f766e' : '#475569'};">${escapeHtml(order.status)}</span></p>
                           </div>
                         </td>
                       </tr>
@@ -423,11 +524,11 @@ async function sendAdminEmailNotification(order) {
                             </tr>
                             <tr>
                               <td valign="top" style="font-weight: bold; padding: 3px 0;">Phone:</td>
-                              <td valign="top" style="padding: 3px 0;">${customer.phone || 'N/A'}</td>
+                              <td valign="top" style="padding: 3px 0;">${safePhone}</td>
                             </tr>
                             <tr>
                               <td valign="top" style="font-weight: bold; padding: 3px 0;">Email:</td>
-                              <td valign="top" style="padding: 3px 0;">${customer.email || 'N/A'}</td>
+                              <td valign="top" style="padding: 3px 0;">${safeEmail}</td>
                             </tr>
                             <tr>
                               <td valign="top" style="font-weight: bold; padding: 3px 0;">Shipping Address:</td>
@@ -471,7 +572,7 @@ async function sendAdminEmailNotification(order) {
                       </tr>
                       ${order.discount > 0 ? `
                       <tr>
-                        <td style="font-size: 14px; color: #b91c1c; padding: 4px 0; font-weight: bold;">Discount (${order.couponCode}):</td>
+                        <td style="font-size: 14px; color: #b91c1c; padding: 4px 0; font-weight: bold;">Discount (${escapeHtml(order.couponCode)}):</td>
                         <td align="right" style="font-size: 14px; color: #b91c1c; font-weight: bold; padding: 4px 0;">-₹${Number(order.discount).toLocaleString('en-IN')}</td>
                       </tr>
                       ` : ''}
@@ -586,23 +687,25 @@ async function sendCustomerOrderConfirmation(order) {
       return;
     }
 
-    const fullName = `${customer.firstName || ''} ${customer.lastName || ''}`.trim() || 'Valued Customer';
-    const fullAddress = [customer.address, customer.city, customer.pin].filter(Boolean).join(', ') || 'No Address Provided';
+    const fullName = escapeHtml(`${customer.firstName || ''} ${customer.lastName || ''}`.trim() || 'Valued Customer');
+    const fullAddress = escapeHtml([customer.address, customer.city, customer.pin].filter(Boolean).join(', ') || 'No Address Provided');
+    const safePhone = escapeHtml(customer.phone || 'N/A');
+    const safeEmail = escapeHtml(customer.email || 'N/A');
 
     // Format order items table rows
     let itemsHTML = '';
     (order.items || []).forEach((item, index) => {
       const rowBg = index % 2 === 0 ? '#ffffff' : '#f9fafb';
-      const amount = item.price * item.qty;
+      const amount = Number(item.price || 0) * Number(item.qty || 1);
       itemsHTML += `
         <tr style="background-color: ${rowBg};">
           <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333;">${index + 1}</td>
           <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #111111; font-weight: bold;">
-            ${item.name}
-            <div style="font-size: 11px; color: #555555; font-weight: normal; margin-top: 2px;">Category: ${item.category || 'Product'}</div>
+            ${escapeHtml(item.name)}
+            <div style="font-size: 11px; color: #555555; font-weight: normal; margin-top: 2px;">Category: ${escapeHtml(item.category || 'Product')}</div>
           </td>
-          <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; text-align: center;">${item.qty}</td>
-          <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; text-align: right;">₹${Number(item.price).toLocaleString('en-IN')}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; text-align: center;">${Number(item.qty || 1)}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; text-align: right;">₹${Number(item.price || 0).toLocaleString('en-IN')}</td>
           <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #111111; text-align: right; font-weight: bold;">₹${amount.toLocaleString('en-IN')}</td>
         </tr>
       `;
@@ -666,8 +769,8 @@ async function sendCustomerOrderConfirmation(order) {
                           <p style="margin: 0; font-size: 13px; color: #333333; line-height: 1.5;">
                             <strong>${fullName}</strong><br>
                             ${fullAddress}<br>
-                            Phone: ${customer.phone || 'N/A'}<br>
-                            Email: ${customer.email || 'N/A'}
+                            Phone: ${safePhone}<br>
+                            Email: ${safeEmail}
                           </p>
                         </td>
                         <td width="50%" valign="top" align="right" style="text-align: right;">
@@ -713,7 +816,7 @@ async function sendCustomerOrderConfirmation(order) {
                       </tr>
                       ${order.discount > 0 ? `
                       <tr>
-                        <td style="font-size: 13px; color: #111111; padding: 4px 0; font-weight: bold;">Discount (${order.couponCode}):</td>
+                        <td style="font-size: 13px; color: #111111; padding: 4px 0; font-weight: bold;">Discount (${escapeHtml(order.couponCode)}):</td>
                         <td align="right" style="font-size: 13px; color: #111111; font-weight: bold; padding: 4px 0; text-align: right;">-₹${Number(order.discount).toLocaleString('en-IN')}</td>
                       </tr>
                       ` : ''}
@@ -828,26 +931,31 @@ async function sendCustomerShippingNotification(order) {
       return;
     }
 
-    const fullName = `${customer.firstName || ''} ${customer.lastName || ''}`.trim() || 'Valued Customer';
-    const fullAddress = [customer.address, customer.city, customer.pin].filter(Boolean).join(', ') || 'No Address Provided';
+    const fullName = escapeHtml(`${customer.firstName || ''} ${customer.lastName || ''}`.trim() || 'Valued Customer');
+    const fullAddress = escapeHtml([customer.address, customer.city, customer.pin].filter(Boolean).join(', ') || 'No Address Provided');
+    const safePhone = escapeHtml(customer.phone || 'N/A');
+    const safeEmail = escapeHtml(customer.email || 'N/A');
     const courierName = order.courierName || 'Our Shipping Partner';
     const trackingId = order.trackingId || '';
-    const trackingLink = trackingId ? (trackingId.startsWith('http') ? trackingId : `https://www.google.com/search?q=${encodeURIComponent(courierName + ' tracking ' + trackingId)}`) : '#';
+    const safeCourier = escapeHtml(courierName);
+    const safeTrackingId = escapeHtml(trackingId);
+    const rawTrackingUrl = trackingId ? (/^https?:\/\//i.test(trackingId) ? sanitizeSafeUrl(trackingId) : `https://www.google.com/search?q=${encodeURIComponent(courierName + ' tracking ' + trackingId)}`) : '';
+    const trackingLink = escapeHtml(rawTrackingUrl || '#');
 
     // Format order items table rows for packing list / invoice
     let itemsHTML = '';
     (order.items || []).forEach((item, index) => {
       const rowBg = index % 2 === 0 ? '#ffffff' : '#f9fafb';
-      const amount = item.price * item.qty;
+      const amount = Number(item.price || 0) * Number(item.qty || 1);
       itemsHTML += `
         <tr style="background-color: ${rowBg};">
           <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333;">${index + 1}</td>
           <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #111111; font-weight: bold;">
-            ${item.name}
-            <div style="font-size: 11px; color: #555555; font-weight: normal; margin-top: 2px;">Category: ${item.category || 'Product'}</div>
+            ${escapeHtml(item.name)}
+            <div style="font-size: 11px; color: #555555; font-weight: normal; margin-top: 2px;">Category: ${escapeHtml(item.category || 'Product')}</div>
           </td>
-          <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; text-align: center;">${item.qty}</td>
-          <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; text-align: right;">₹${Number(item.price).toLocaleString('en-IN')}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; text-align: center;">${Number(item.qty || 1)}</td>
+          <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #333333; text-align: right;">₹${Number(item.price || 0).toLocaleString('en-IN')}</td>
           <td style="padding: 10px; border-bottom: 1px solid #e5e7eb; font-family: Helvetica, Arial, sans-serif; font-size: 14px; color: #111111; text-align: right; font-weight: bold;">₹${amount.toLocaleString('en-IN')}</td>
         </tr>
       `;
@@ -911,15 +1019,15 @@ async function sendCustomerShippingNotification(order) {
                           <p style="margin: 0; font-size: 13px; color: #333333; line-height: 1.5;">
                             <strong>${fullName}</strong><br>
                             ${fullAddress}<br>
-                            Phone: ${customer.phone || 'N/A'}<br>
-                            Email: ${customer.email || 'N/A'}
+                            Phone: ${safePhone}<br>
+                            Email: ${safeEmail}
                           </p>
                         </td>
                         <td width="50%" valign="top" align="right" style="text-align: right;">
                           <h3 style="margin: 0 0 8px 0; font-size: 12px; font-weight: 800; color: #111111; text-transform: uppercase; letter-spacing: 0.5px;">Shipping Details:</h3>
                           <p style="margin: 0; font-size: 13px; color: #333333; line-height: 1.5;">
-                            <strong>Courier:</strong> ${courierName}<br>
-                            <strong>Tracking ID:</strong> ${trackingId || 'N/A'}<br>
+                            <strong>Courier:</strong> ${safeCourier}<br>
+                            <strong>Tracking ID:</strong> ${safeTrackingId || 'N/A'}<br>
                             <strong>Date Shipped:</strong> ${new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' })}<br>
                             <strong>Status:</strong> Shipped
                           </p>
@@ -948,7 +1056,7 @@ async function sendCustomerShippingNotification(order) {
                           <p style="margin: 0 0 12px 0; font-size: 14px; color: #333333; line-height: 1.5;">
                             Your package has been dispatched. Track your delivery status using the link below:
                           </p>
-                          <a href="${trackingLink}" target="_blank" style="background-color: #111111; border: 1px solid #111111; color: #ffffff; padding: 10px 22px; text-decoration: none; font-weight: bold; display: inline-block; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; border-radius: 4px;">🚚 Track Your Order Live</a>
+                          <a href="${trackingLink}" target="_blank" rel="noopener noreferrer" style="background-color: #111111; border: 1px solid #111111; color: #ffffff; padding: 10px 22px; text-decoration: none; font-weight: bold; display: inline-block; font-size: 12px; text-transform: uppercase; letter-spacing: 0.5px; border-radius: 4px;">🚚 Track Your Order Live</a>
                         </td>
                       </tr>
                     </table>
@@ -986,7 +1094,7 @@ async function sendCustomerShippingNotification(order) {
                       </tr>
                       ${order.discount > 0 ? `
                       <tr>
-                        <td style="font-size: 13px; color: #111111; padding: 4px 0; font-weight: bold;">Discount (${order.couponCode}):</td>
+                        <td style="font-size: 13px; color: #111111; padding: 4px 0; font-weight: bold;">Discount (${escapeHtml(order.couponCode)}):</td>
                         <td align="right" style="font-size: 13px; color: #111111; font-weight: bold; padding: 4px 0; text-align: right;">-₹${Number(order.discount).toLocaleString('en-IN')}</td>
                       </tr>
                       ` : ''}
@@ -1220,11 +1328,11 @@ async function sendAdminReviewNotification(review, product) {
     const emailHTML = `
       <div style="font-family:Arial,sans-serif;max-width:540px;margin:0 auto;padding:25px;background:#f8fafc;border-radius:12px;border:1px solid #e2e8f0;box-shadow:0 2px 8px rgba(0,0,0,0.04);">
         <h2 style="color:#0f766e;margin:0 0 16px 0;font-size:20px;border-bottom:2px solid #0f766e;padding-bottom:10px;">⭐ New Product Review Received</h2>
-        <p style="margin:6px 0;font-size:14px;color:#1e293b;"><strong>Product:</strong> ${product.name} (ID: ${product.id})</p>
-        <p style="margin:6px 0;font-size:14px;color:#1e293b;"><strong>Submitted By:</strong> ${review.userName} (User ID: ${review.userId})</p>
+        <p style="margin:6px 0;font-size:14px;color:#1e293b;"><strong>Product:</strong> ${escapeHtml(product.name)} (ID: ${Number(product.id)})</p>
+        <p style="margin:6px 0;font-size:14px;color:#1e293b;"><strong>Submitted By:</strong> ${escapeHtml(review.userName)} (User ID: ${Number(review.userId)})</p>
         <p style="margin:6px 0;font-size:14px;color:#1e293b;"><strong>Rating:</strong> ${'★'.repeat(review.rating)}${'☆'.repeat(5 - review.rating)} (${review.rating}/5)</p>
         <div style="background:#ffffff;border-left:4px solid #0f766e;padding:15px;margin:15px 0;font-style:italic;border-radius:0 8px 8px 0;box-shadow:inset 0 1px 3px rgba(0,0,0,0.02);color:#334155;font-size:14px;line-height:1.6;">
-          "${review.comment}"
+          "${escapeHtml(review.comment)}"
         </div>
         <p style="font-size:11px;color:#64748b;margin:15px 0 0 0;">Submitted at: ${new Date(review.createdAt).toLocaleString('en-IN')}</p>
       </div>`;
@@ -1269,16 +1377,18 @@ const uploadStorage = multer.diskStorage({
   }
 });
 
+const ALLOWED_UPLOAD_EXTS = new Set(['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif']);
 const uploadProductImage = multer({
   storage: uploadStorage,
-  limits: { fileSize: 15 * 1024 * 1024 },
+  limits: { fileSize: 15 * 1024 * 1024, files: 1 },
   fileFilter: (req, file, cb) => {
-    const ext = path.extname(file.originalname).toLowerCase();
-    const isAllowedExt = ['.jpg', '.jpeg', '.png', '.webp', '.heic', '.heif'].includes(ext);
-    const isAllowedMime = allowedImageTypes.has(file.mimetype);
-    // Some browsers send HEIC with octet-stream MIME — allow by extension too
-    if (!isAllowedMime && !isAllowedExt) {
-      return cb(new Error('Only JPG, PNG, WEBP, HEIC and HEIF images are allowed'));
+    const ext = path.extname(file.originalname || '').toLowerCase();
+    const mime = String(file.mimetype || '').toLowerCase();
+    const isAllowedExt = ALLOWED_UPLOAD_EXTS.has(ext);
+    const isAllowedMime = allowedImageTypes.has(mime) || (HEIC_EXTS.has(ext) && mime === 'application/octet-stream');
+    // Require BOTH safe extension and safe raster/HEIC MIME type to block HTML/SVG/script uploads
+    if (!isAllowedExt || !isAllowedMime) {
+      return cb(new Error('Only valid JPG, PNG, WEBP, HEIC and HEIF images are allowed'));
     }
     cb(null, true);
   }
@@ -1286,23 +1396,62 @@ const uploadProductImage = multer({
 
 // ── Middleware ──────────────────────────────────────────────
 app.use(compression());
-app.use(cors());
+
+const configuredAllowedOrigins = new Set([
+  'https://rkresinart.com',
+  'https://www.rkresinart.com',
+  ...(process.env.RENDER_EXTERNAL_URL ? [process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '')] : []),
+  ...(process.env.ALLOWED_ORIGINS ? process.env.ALLOWED_ORIGINS.split(',').map(s => s.trim().replace(/\/$/, '')).filter(Boolean) : [])
+]);
+app.use(cors({
+  origin: (origin, callback) => {
+    if (!origin) return callback(null, true); // Same-origin navigations and non-browser clients
+    const cleanOrigin = origin.replace(/\/$/, '');
+    if (configuredAllowedOrigins.has(cleanOrigin)) return callback(null, true);
+    if (process.env.NODE_ENV !== 'production' && /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i.test(cleanOrigin)) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
+  credentials: true
+}));
+
 app.use(
   helmet({
-    // Disable Content Security Policy to prevent breaking any third-party script, stylesheet,
-    // font, or image loads (e.g., Razorpay, Google Fonts, unpkg, jsdelivr CDN scripts).
-    contentSecurityPolicy: false,
-    // Disable Cross-Origin Opener and Embedder policies to avoid blocking cross-origin resources or popups.
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'", 'https://unpkg.com', 'https://cdn.jsdelivr.net', 'https://checkout.razorpay.com'],
+        scriptSrcAttr: ["'unsafe-inline'"],
+        styleSrc: ["'self'", "'unsafe-inline'", 'https://fonts.googleapis.com'],
+        fontSrc: ["'self'", 'data:', 'https://fonts.gstatic.com'],
+        imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+        connectSrc: ["'self'", 'https://api.imgbb.com', 'https://api.razorpay.com', 'https://lumberjack.razorpay.com', 'https://unpkg.com', 'https://cdn.jsdelivr.net'],
+        frameSrc: ["'self'", 'https://api.razorpay.com', 'https://checkout.razorpay.com', 'https://maps.google.com', 'https://www.google.com'],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
+        frameAncestors: ["'none'"],
+      },
+    },
     crossOriginEmbedderPolicy: false,
     crossOriginOpenerPolicy: false,
     crossOriginResourcePolicy: false,
-    // Explicitly set X-Frame-Options to DENY to protect against Clickjacking attacks.
-    frameguard: {
-      action: 'deny',
-    },
+    referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
+    frameguard: { action: 'deny' },
   })
 );
-app.use(bodyParser.json());
+app.use((req, res, next) => {
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+app.use(bodyParser.json({ limit: '256kb' }));
+app.use((req, res, next) => {
+  if (req.body && typeof req.body === 'object') {
+    req.body = stripUnsafeKeys(req.body);
+  }
+  next();
+});
 
 // ── IP Geolocation & Security Helpers ──────────────────────────
 const failedLoginTracker = {};
@@ -1316,12 +1465,16 @@ function normalizeClientIp(ip) {
   return normalizedIp || '127.0.0.1';
 }
 
+// Always resolve client IP from Express's trust-proxy-verified req.ip (never raw spoofable X-Forwarded-For)
+function getClientIp(req) {
+  return normalizeClientIp(req.ip || req.socket?.remoteAddress || '');
+}
+
 const DEVELOPER_WHITELIST_IPS = [
-  '152.59.2.171', // Developer PC IP
   '127.0.0.1',
   '::1',
   '::ffff:127.0.0.1',
-  ...(process.env.DEVELOPER_IPS ? process.env.DEVELOPER_IPS.split(',').map(s => s.trim()) : [])
+  ...(process.env.DEVELOPER_IPS ? process.env.DEVELOPER_IPS.split(',').map(s => normalizeClientIp(s)).filter(Boolean) : [])
 ];
 
 function isWhitelistedIp(ip) {
@@ -1522,16 +1675,16 @@ async function sendSecurityAlertEmail(user, geo, ip) {
   const htmlContent = `
     <div style="font-family: Arial, sans-serif; padding: 20px; line-height: 1.6; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px;">
       <h2 style="color: #dc2626; margin-top: 0;">⚠️ Security Notice</h2>
-      <p>Hello ${user.firstName || 'User'},</p>
+      <p>Hello ${escapeHtml(user.firstName || user.name || 'User')},</p>
       <p>We detected a login to your RK Resin Art account from a location or device we don't recognize:</p>
       <table style="width: 100%; border-collapse: collapse; margin: 20px 0; background: #f8fafc; border-radius: 6px;">
         <tr>
           <td style="padding: 10px; font-weight: bold; width: 35%;">Location:</td>
-          <td style="padding: 10px;">${geo.city}, ${geo.region}, ${geo.country}</td>
+          <td style="padding: 10px;">${escapeHtml(geo.city)}, ${escapeHtml(geo.region)}, ${escapeHtml(geo.country)}</td>
         </tr>
         <tr>
           <td style="padding: 10px; font-weight: bold;">IP Address:</td>
-          <td style="padding: 10px;">${ip}</td>
+          <td style="padding: 10px;">${escapeHtml(ip)}</td>
         </tr>
         <tr>
           <td style="padding: 10px; font-weight: bold;">Date/Time:</td>
@@ -1626,7 +1779,7 @@ const authLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   handler: (req, res, next, options) => {
-    const clientIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '127.0.0.1');
+    const clientIp = getClientIp(req);
     logSecurityEvent(clientIp, 'RATE_LIMIT_EXCEEDED', `Auth rate limit exceeded on ${req.originalUrl || req.url}`);
     res.status(options.statusCode).send(options.message);
   }
@@ -1639,7 +1792,7 @@ const checkoutLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
   handler: (req, res, next, options) => {
-    const clientIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '127.0.0.1');
+    const clientIp = getClientIp(req);
     logSecurityEvent(clientIp, 'RATE_LIMIT_EXCEEDED', `Checkout rate limit exceeded on ${req.originalUrl || req.url}`);
     res.status(options.statusCode).send(options.message);
   }
@@ -1659,8 +1812,16 @@ app.use((req, res, next) => {
   const rc = req.headers.cookie;
   if (rc) {
     rc.split(';').forEach(cookie => {
-      const parts = cookie.split('=');
-      req.cookies[parts.shift().trim()] = decodeURI(parts.join('='));
+      const idx = cookie.indexOf('=');
+      if (idx === -1) return;
+      const key = cookie.slice(0, idx).trim();
+      const rawVal = cookie.slice(idx + 1);
+      if (!key || FORBIDDEN_KEYS.has(key)) return;
+      try {
+        req.cookies[key] = decodeURIComponent(rawVal);
+      } catch {
+        req.cookies[key] = rawVal;
+      }
     });
   }
   next();
@@ -1668,7 +1829,7 @@ app.use((req, res, next) => {
 
 // Blocklist enforcement middleware
 app.use((req, res, next) => {
-  const normalizedIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '');
+  const normalizedIp = getClientIp(req);
   
   if (isWhitelistedIp(normalizedIp)) {
     return next();
@@ -1678,15 +1839,14 @@ app.use((req, res, next) => {
   const blockedIps = db.blockedIps || [];
 
   if (blockedIps.includes(normalizedIp)) {
-    return res.status(403).send(`<h1>403 Forbidden</h1><p>Access denied. Your IP address (${normalizedIp}) has been blocked by the administrator.</p>`);
+    return res.status(403).send(`<h1>403 Forbidden</h1><p>Access denied. Your IP address (${escapeHtml(normalizedIp)}) has been blocked by the administrator.</p>`);
   }
   next();
 });
 
 // Real-Time Attack & Intrusion Detection Shield
 app.use((req, res, next) => {
-  const clientIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '127.0.0.1');
-  if (isWhitelistedIp(clientIp)) return next();
+  const clientIp = getClientIp(req);
 
   let rawUrl = '';
   try {
@@ -1761,13 +1921,18 @@ app.use((req, res, next) => {
 // Developer request logger & analytics collector middleware
 app.use((req, res, next) => {
   const startTime = Date.now();
-  const clientIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '127.0.0.1');
+  const clientIp = getClientIp(req);
   
   let visitorId = req.cookies.visitor_id;
   let isNewVisitor = false;
   if (!visitorId) {
     visitorId = crypto.randomBytes(16).toString('hex');
-    res.cookie('visitor_id', visitorId, { maxAge: 365 * 24 * 60 * 60 * 1000, httpOnly: true });
+    res.cookie('visitor_id', visitorId, {
+      maxAge: 365 * 24 * 60 * 60 * 1000,
+      httpOnly: true,
+      sameSite: 'lax',
+      secure: process.env.NODE_ENV === 'production' || !!process.env.RENDER
+    });
     isNewVisitor = true;
   }
 
@@ -1822,8 +1987,14 @@ app.use((req, res, next) => {
 // Apply global rate limiting to all APIs
 app.use('/api/', globalLimiter);
 
-app.use(express.static(path.join(__dirname, 'public')));
-app.use('/uploads', express.static(UPLOAD_DIR));
+app.use(express.static(path.join(__dirname, 'public'), { index: false }));
+app.use('/uploads', express.static(UPLOAD_DIR, {
+  dotfiles: 'deny',
+  setHeaders: (res) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox;");
+  }
+}));
 
 
 function getFirebaseDbUrl() {
@@ -2153,8 +2324,13 @@ function requireAdmin(req, res, next) {
   if (!token) return res.status(401).json({ error: 'No token provided' });
 
   try {
-    const decoded = jwt.verify(token, getJwtSecret());
+    const decoded = jwt.verify(token, getJwtSecret(), { algorithms: ['HS256'] });
     if (decoded.role !== 'admin') return res.status(403).json({ error: 'Forbidden' });
+    const db = readDB();
+    const changedAt = Number(db.settings?.adminPasswordChangedAt || 0);
+    if (changedAt && decoded.iat && (decoded.iat * 1000 + 1000) < changedAt) {
+      return res.status(401).json({ error: 'Session expired due to password change. Please log in again.' });
+    }
     next();
   } catch (err) {
     res.status(401).json({ error: 'Invalid or expired token' });
@@ -2168,8 +2344,17 @@ function getUserFromRequest(req) {
   if (parts.length !== 2 || parts[0] !== 'Bearer') return null;
 
   try {
-    const decoded = jwt.verify(parts[1], getJwtSecret());
+    const decoded = jwt.verify(parts[1], getJwtSecret(), { algorithms: ['HS256'] });
     if (decoded.role !== 'user' && decoded.role !== 'admin') return null;
+    if (decoded.role === 'user') {
+      const db = readDB();
+      const user = (db.users || []).find(u => u.id === decoded.userId);
+      if (!user) return null;
+      const changedAt = Number(user.passwordChangedAt || 0);
+      if (changedAt && decoded.iat && (decoded.iat * 1000 + 1000) < changedAt) {
+        return null;
+      }
+    }
     return decoded;
   } catch {
     return null;
@@ -2196,7 +2381,13 @@ app.get('/api/test-email', requireAdmin, async (req, res) => {
   try {
     const db = readDB();
     const senderEmail = mailTransporter.options.auth.user;
-    const targetEmail = req.query.to || db.settings.adminEmail || senderEmail;
+    const rawTarget = typeof req.query.to === 'string' ? req.query.to.trim() : '';
+    const targetEmail = rawTarget || db.settings.adminEmail || senderEmail;
+    if (!targetEmail || typeof targetEmail !== 'string' || !/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(targetEmail) || targetEmail.length > 254) {
+      return res.status(400).json({ success: false, error: 'Invalid target email address' });
+    }
+    const safeSender = escapeHtml(senderEmail);
+    const safeTarget = escapeHtml(targetEmail);
     const info = await mailTransporter.sendMail({
       from: `"RK Resin Art" <${senderEmail}>`,
       to: targetEmail,
@@ -2205,7 +2396,7 @@ app.get('/api/test-email', requireAdmin, async (req, res) => {
         <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:30px;background:#f0fdfa;border-radius:12px;border:1px solid #0f766e;">
           <h2 style="color:#0f766e;margin:0 0 12px 0;">✅ Email is working!</h2>
           <p style="color:#334155;font-size:15px;">This is a test email from your <strong>RK Resin Art</strong> store.</p>
-          <p style="color:#64748b;font-size:13px;">Sent via: <strong>${senderEmail}</strong><br>Sent to: <strong>${targetEmail}</strong><br>Time: ${new Date().toLocaleString('en-IN')}</p>
+          <p style="color:#64748b;font-size:13px;">Sent via: <strong>${safeSender}</strong><br>Sent to: <strong>${safeTarget}</strong><br>Time: ${escapeHtml(new Date().toLocaleString('en-IN'))}</p>
           <p style="color:#0f766e;font-weight:bold;margin-top:20px;">Your email notifications are set up correctly 🎉</p>
         </div>`,
       text: `RK Resin Art SMTP Test\nEmail is working!\nSent via: ${senderEmail}\nSent to: ${targetEmail}\nTime: ${new Date().toLocaleString('en-IN')}`
@@ -2402,8 +2593,12 @@ app.get('/api/products/:id', (req, res) => {
 // POST admin login
 app.post('/api/admin/login', authLimiter, async (req, res) => {
   const db = readDB();
-  const { password } = req.body;
-  const clientIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '127.0.0.1');
+  const { password } = req.body || {};
+  const clientIp = getClientIp(req);
+
+  if (typeof password !== 'string' || !password || password.length > 256) {
+    return res.status(400).json({ error: 'Valid password is required' });
+  }
 
   // Check if temporarily held due to 5 failed attempts in 15 minutes
   const lockout = getLoginLockoutInfo(clientIp);
@@ -2423,7 +2618,7 @@ app.post('/api/admin/login', authLimiter, async (req, res) => {
     if (envAdminPass.startsWith('$2')) {
       passwordMatch = await bcrypt.compare(password, envAdminPass);
     } else {
-      passwordMatch = (password === envAdminPass);
+      passwordMatch = safeStringEqual(password, envAdminPass);
     }
   }
 
@@ -2432,7 +2627,7 @@ app.post('/api/admin/login', authLimiter, async (req, res) => {
     if (storedPass.startsWith('$2')) {
       passwordMatch = await bcrypt.compare(password, storedPass);
     } else {
-      passwordMatch = (password === storedPass);
+      passwordMatch = safeStringEqual(password, storedPass);
       if (passwordMatch) {
         try {
           db.settings.adminPassword = await bcrypt.hash(password, 10);
@@ -2475,21 +2670,21 @@ app.post('/api/admin/login', authLimiter, async (req, res) => {
   });
   writeDB(db);
 
-  const token = jwt.sign({ role: 'admin' }, getJwtSecret(), { expiresIn: '8h' });
+  const token = jwt.sign({ role: 'admin' }, getJwtSecret(), { algorithm: 'HS256', expiresIn: '8h' });
   res.json({ token, success: true });
 });
 
 // POST change admin password
 app.post('/api/admin/change-password', requireAdmin, async (req, res) => {
   const db = readDB();
-  const { currentPassword, newPassword } = req.body;
-  const clientIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '127.0.0.1');
+  const { currentPassword, newPassword } = req.body || {};
+  const clientIp = getClientIp(req);
 
-  if (!currentPassword || !newPassword) {
+  if (typeof currentPassword !== 'string' || typeof newPassword !== 'string' || !currentPassword || !newPassword) {
     return res.status(400).json({ error: 'Current password and new password are required' });
   }
-  if (newPassword.length < 8) {
-    return res.status(400).json({ error: 'New admin password must be at least 8 characters' });
+  if (newPassword.length < 8 || newPassword.length > 256) {
+    return res.status(400).json({ error: 'New admin password must be between 8 and 256 characters' });
   }
 
   const envAdminPass = process.env.ADMIN_PASSWORD;
@@ -2497,10 +2692,10 @@ app.post('/api/admin/change-password', requireAdmin, async (req, res) => {
 
   let passwordMatch = false;
   if (envAdminPass) {
-    passwordMatch = envAdminPass.startsWith('$2') ? await bcrypt.compare(currentPassword, envAdminPass) : (currentPassword === envAdminPass);
+    passwordMatch = envAdminPass.startsWith('$2') ? await bcrypt.compare(currentPassword, envAdminPass) : safeStringEqual(currentPassword, envAdminPass);
   }
   if (!passwordMatch && storedPass) {
-    passwordMatch = storedPass.startsWith('$2') ? await bcrypt.compare(currentPassword, storedPass) : (currentPassword === storedPass);
+    passwordMatch = storedPass.startsWith('$2') ? await bcrypt.compare(currentPassword, storedPass) : safeStringEqual(currentPassword, storedPass);
   }
 
   if (!passwordMatch) {
@@ -2510,6 +2705,7 @@ app.post('/api/admin/change-password', requireAdmin, async (req, res) => {
 
   db.settings = db.settings || {};
   db.settings.adminPassword = await bcrypt.hash(newPassword, 10);
+  db.settings.adminPasswordChangedAt = Date.now();
   writeDB(db);
   logSecurityEvent(clientIp, 'ADMIN_PASSWORD_CHANGED', 'Admin password changed successfully');
   res.json({ success: true, message: 'Admin password changed successfully!' });
@@ -2521,13 +2717,14 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
   const db = readDB();
   db.users = db.users || [];
 
-  const name = (req.body.name || '').trim();
-  const email = (req.body.email || '').trim().toLowerCase();
-  const phone = (req.body.phone || '').trim();
-  const password = req.body.password || '';
+  const name = typeof req.body.name === 'string' ? req.body.name.trim().slice(0, 100) : '';
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase().slice(0, 150) : '';
+  const phone = typeof req.body.phone === 'string' ? req.body.phone.trim().slice(0, 25) : '';
+  const password = typeof req.body.password === 'string' ? req.body.password : '';
+  const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-  if (!name || !email || !phone || password.length < 6) {
-    return res.status(400).json({ error: 'Name, email, phone and 6+ character password are required' });
+  if (!name || !emailRegex.test(email) || !phone || password.length < 6 || password.length > 256) {
+    return res.status(400).json({ error: 'Valid name, email, phone and 6+ character password are required' });
   }
   if (db.users.some(u => u.email === email)) {
     return res.status(409).json({ error: 'Email is already registered' });
@@ -2538,25 +2735,30 @@ app.post('/api/auth/register', authLimiter, async (req, res) => {
     name,
     email,
     phone,
-    address: (req.body.address || '').trim(),
-    city: (req.body.city || '').trim(),
-    pin: (req.body.pin || '').trim(),
+    address: typeof req.body.address === 'string' ? req.body.address.trim().slice(0, 300) : '',
+    city: typeof req.body.city === 'string' ? req.body.city.trim().slice(0, 80) : '',
+    pin: typeof req.body.pin === 'string' ? req.body.pin.trim().slice(0, 15) : '',
     passwordHash: await bcrypt.hash(password, 10),
+    passwordChangedAt: Date.now(),
     createdAt: new Date().toISOString()
   };
   db.users.push(user);
   writeDB(db);
 
-  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { expiresIn: '30d' });
+  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { algorithm: 'HS256', expiresIn: '30d' });
   res.json({ token, user: publicUser(user) });
 });
 
 app.post('/api/auth/login', authLimiter, async (req, res) => {
   const db = readDB();
   db.users = db.users || [];
-  const email = (req.body.email || '').trim().toLowerCase();
-  const password = req.body.password || '';
-  const clientIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '127.0.0.1');
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = typeof req.body.password === 'string' ? req.body.password : '';
+  const clientIp = getClientIp(req);
+
+  if (!email || !password || password.length > 256) {
+    return res.status(400).json({ error: 'Valid email and password are required' });
+  }
 
   // Check if temporarily held due to 5 failed attempts in 15 minutes
   const lockout = getLoginLockoutInfo(clientIp);
@@ -2568,7 +2770,7 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
 
   const user = db.users.find(u => u.email === email);
 
-  if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+  if (!user || !user.passwordHash || !(await bcrypt.compare(password, user.passwordHash))) {
     recordFailedLogin(clientIp);
     logSecurityEvent(clientIp, 'FAILED_LOGIN', `Failed login attempt for email: ${email}`);
     const postLockout = getLoginLockoutInfo(clientIp);
@@ -2610,14 +2812,14 @@ app.post('/api/auth/login', authLimiter, async (req, res) => {
     email: user.email,
     role: 'User',
     ip: clientIp,
-    location: geo
+    location: formatLocationLabel(geo)
   });
   if (db.loginLogs.length > 500) {
     db.loginLogs.shift();
   }
   writeDB(db);
 
-  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { expiresIn: '30d' });
+  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { algorithm: 'HS256', expiresIn: '30d' });
   res.json({ token, user: publicUser(db.users[idx] || user) });
 });
 
@@ -2651,11 +2853,30 @@ app.get('/api/auth/cart', requireUser, (req, res) => {
 
 // PUT customer cart (sync to db)
 app.put('/api/auth/cart', requireUser, (req, res) => {
+  if (!Array.isArray(req.body.cart)) {
+    return res.status(400).json({ error: 'Cart must be an array' });
+  }
+  if (req.body.cart.length > 100) {
+    return res.status(400).json({ error: 'Cart exceeds maximum allowed items (100)' });
+  }
+
+  const sanitizedCart = req.body.cart
+    .filter(item => item && typeof item === 'object' && !Array.isArray(item) && (typeof item.id === 'number' || (typeof item.id === 'string' && item.id.length <= 64)))
+    .map(item => {
+      const cleanItem = pickFields(item, ['id', 'name', 'price', 'originalPrice', 'image', 'category', 'variantLabel', 'variantIndex', 'stock', 'badge', 'variants']);
+      cleanItem.qty = Math.min(100, Math.max(1, parseInt(item.qty, 10) || 1));
+      if (cleanItem.name !== undefined) cleanItem.name = String(cleanItem.name).slice(0, 200);
+      if (cleanItem.category !== undefined) cleanItem.category = String(cleanItem.category).slice(0, 100);
+      if (cleanItem.variantLabel !== undefined) cleanItem.variantLabel = String(cleanItem.variantLabel).slice(0, 100);
+      if (cleanItem.image !== undefined) cleanItem.image = sanitizeSafeUrl(String(cleanItem.image).slice(0, 1000));
+      return cleanItem;
+    });
+
   const db = readDB();
   const idx = db.users.findIndex(u => u.id === req.user.userId);
   if (idx === -1) return res.status(404).json({ error: 'User not found' });
-  
-  db.users[idx].cart = req.body.cart || [];
+
+  db.users[idx].cart = sanitizedCart;
   writeDB(db);
   res.json({ success: true, cart: db.users[idx].cart });
 });
@@ -2744,14 +2965,14 @@ app.delete('/api/admin/users/:id', requireAdmin, (req, res) => {
 const otpStore = new Map(); // email -> { otp, expiresAt }
 
 // POST request OTP — user must be logged in
-app.post('/api/auth/request-password-otp', requireUser, async (req, res) => {
+app.post('/api/auth/request-password-otp', authLimiter, requireUser, async (req, res) => {
   const db = readDB();
   const user = (db.users || []).find(u => u.id === req.user.userId);
   if (!user) return res.status(404).json({ error: 'User not found' });
 
   const { newPassword } = req.body;
-  if (!newPassword || newPassword.length < 8) {
-    return res.status(400).json({ error: 'New password must be at least 8 characters' });
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'New password must be between 8 and 128 characters' });
   }
 
   // Cryptographically secure 6-digit OTP
@@ -2767,7 +2988,7 @@ app.post('/api/auth/request-password-otp', requireUser, async (req, res) => {
         <h2 style="color:#0f766e;margin:8px 0">Password Change OTP</h2>
         <p style="color:#6b7280;margin:0">RK Resin Art Account Security</p>
       </div>
-      <p style="color:#374151">Hi <strong>${user.name}</strong>,</p>
+      <p style="color:#374151">Hi <strong>${escapeHtml(user.name)}</strong>,</p>
       <p style="color:#374151">You requested a password change. Use the OTP below to confirm. <strong>This OTP expires in 5 minutes.</strong></p>
       <div style="text-align:center;margin:28px 0">
         <div style="display:inline-block;background:#0f766e;color:#fff;font-size:2.2rem;font-weight:900;letter-spacing:10px;padding:16px 32px;border-radius:10px">${otp}</div>
@@ -2804,10 +3025,13 @@ app.post('/api/auth/request-password-otp', requireUser, async (req, res) => {
 });
 
 // POST confirm OTP + change password
-app.post('/api/auth/change-password', requireUser, async (req, res) => {
+app.post('/api/auth/change-password', authLimiter, requireUser, async (req, res) => {
   const { otp, newPassword } = req.body;
-  if (!otp || !newPassword || newPassword.length < 8) {
-    return res.status(400).json({ error: 'OTP and a new password (8+ chars) are required' });
+  if (typeof otp !== 'string' && typeof otp !== 'number') {
+    return res.status(400).json({ error: 'Valid OTP and new password (8+ chars) are required' });
+  }
+  if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'OTP and a new password (8-128 chars) are required' });
   }
 
   const db = readDB();
@@ -2825,28 +3049,30 @@ app.post('/api/auth/change-password', requireUser, async (req, res) => {
     otpStore.delete(user.email);
     return res.status(429).json({ error: 'Too many incorrect attempts. This OTP has been invalidated. Please request a new one.' });
   }
-  if (stored.otp !== String(otp).trim()) {
+  if (!safeStringEqual(stored.otp, String(otp).trim())) {
     return res.status(400).json({ error: `Incorrect OTP. ${5 - stored.attempts} attempts remaining.` });
   }
   if (stored.userId !== req.user.userId) {
     return res.status(403).json({ error: 'OTP mismatch. Please request a new one.' });
   }
 
-  // Valid — update password
+  // Valid — update password and revoke prior tokens
   otpStore.delete(user.email);
   const idx = db.users.findIndex(u => u.id === req.user.userId);
   db.users[idx].passwordHash = await bcrypt.hash(newPassword, 10);
+  db.users[idx].passwordChangedAt = Date.now();
   delete db.users[idx].passwordPlain;
   writeDB(db);
-  res.json({ success: true, message: 'Password changed successfully!' });
+  const token = jwt.sign({ role: 'user', userId: db.users[idx].id }, getJwtSecret(), { expiresIn: '30d', algorithm: 'HS256' });
+  res.json({ success: true, token, message: 'Password changed successfully!' });
 });
 
 // ── UNAUTHENTICATED FORGOT PASSWORD VIA OTP (Login screen) ─────────
 
 // POST request forgot password OTP
 app.post('/api/auth/forgot-password-otp', authLimiter, async (req, res) => {
-  const email = (req.body.email || '').trim().toLowerCase();
-  if (!email || !email.includes('@')) {
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  if (!email || !email.includes('@') || email.length > 254) {
     return res.status(400).json({ error: 'Please enter a valid registered email address' });
   }
 
@@ -2868,7 +3094,7 @@ app.post('/api/auth/forgot-password-otp', authLimiter, async (req, res) => {
         <h2 style="color:#0f766e;margin:8px 0">Reset Password OTP</h2>
         <p style="color:#6b7280;margin:0">RK Resin Art Account Security</p>
       </div>
-      <p style="color:#374151">Hi <strong>${user.name}</strong>,</p>
+      <p style="color:#374151">Hi <strong>${escapeHtml(user.name)}</strong>,</p>
       <p style="color:#374151">We received a request to reset your password. Use the 6-digit OTP code below. <strong>This OTP expires in 5 minutes.</strong></p>
       <div style="text-align:center;margin:28px 0">
         <div style="display:inline-block;background:#0f766e;color:#fff;font-size:2.2rem;font-weight:900;letter-spacing:10px;padding:16px 32px;border-radius:10px">${otp}</div>
@@ -2905,11 +3131,11 @@ app.post('/api/auth/forgot-password-otp', authLimiter, async (req, res) => {
 
 // POST verify OTP & reset password -> logs user in automatically!
 app.post('/api/auth/reset-password-otp', authLimiter, async (req, res) => {
-  const email = (req.body.email || '').trim().toLowerCase();
+  const email = typeof req.body.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const { otp, newPassword } = req.body;
 
-  if (!email || !otp || !newPassword || newPassword.length < 6) {
-    return res.status(400).json({ error: 'Email, OTP, and a new password (6+ chars) are required' });
+  if (!email || !otp || typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'Email, OTP, and a new password (8-128 chars) are required' });
   }
 
   const db = readDB();
@@ -2927,19 +3153,20 @@ app.post('/api/auth/reset-password-otp', authLimiter, async (req, res) => {
     otpStore.delete(user.email);
     return res.status(429).json({ error: 'Too many incorrect attempts. This OTP has been invalidated. Please request a new one.' });
   }
-  if (stored.otp !== String(otp).trim()) {
+  if (!safeStringEqual(stored.otp, String(otp).trim())) {
     return res.status(400).json({ error: `Incorrect OTP code. ${5 - stored.attempts} attempts remaining.` });
   }
 
-  // Valid OTP -> update password hash
+  // Valid OTP -> update password hash & revoke prior tokens
   otpStore.delete(user.email);
   const idx = db.users.findIndex(u => u.id === user.id);
   db.users[idx].passwordHash = await bcrypt.hash(newPassword, 10);
+  db.users[idx].passwordChangedAt = Date.now();
   delete db.users[idx].passwordPlain;
   writeDB(db);
 
   // Generate JWT token so user is automatically logged in!
-  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { expiresIn: '30d' });
+  const token = jwt.sign({ role: 'user', userId: user.id }, getJwtSecret(), { expiresIn: '30d', algorithm: 'HS256' });
   res.json({ token, user: publicUser(db.users[idx]), message: 'Password reset & logged in successfully!' });
 });
 
@@ -2947,10 +3174,15 @@ app.post('/api/auth/reset-password-otp', authLimiter, async (req, res) => {
 
 app.post('/api/payment/validate-coupon', (req, res) => {
   const { code, subtotal } = req.body;
-  if (!code) return res.status(400).json({ error: 'Promo code is required' });
-  if (subtotal === undefined || isNaN(subtotal)) return res.status(400).json({ error: 'Subtotal is required and must be a number' });
+  if (typeof code !== 'string' || !code.trim() || code.length > 64) {
+    return res.status(400).json({ error: 'Valid promo code is required' });
+  }
+  const numSubtotal = Number(subtotal);
+  if (subtotal === undefined || !Number.isFinite(numSubtotal) || numSubtotal < 0) {
+    return res.status(400).json({ error: 'Subtotal is required and must be a valid non-negative number' });
+  }
 
-  const result = validatePromoCode(code, Number(subtotal));
+  const result = validatePromoCode(code, numSubtotal);
   if (!result.valid) {
     return res.status(400).json({ error: result.error });
   }
@@ -2967,62 +3199,142 @@ function getCatalogItemPrice(prod, selectedVariant) {
   return Number(prod.price || 0);
 }
 
-// ── Razorpay Online Payment Routes ──────────────────────────
-// 1. Create Razorpay order (secure, server-side calculations)
-app.post('/api/payment/create-order', checkoutLimiter, (req, res) => {
-  const db = readDB();
-  const { items, couponCode } = req.body;
-  if (!items || !items.length) return res.status(400).json({ error: 'No items provided' });
+function sanitizeOrderCustomer(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const clean = pickFields(raw, ['firstName', 'lastName', 'email', 'phone', 'address', 'city', 'state', 'pin', 'pincode', 'notes', 'landmark']);
+  const limits = { address: 500, notes: 500, email: 254 };
+  for (const key of Object.keys(clean)) {
+    const val = clean[key];
+    clean[key] = typeof val === 'string' || typeof val === 'number'
+      ? String(val).trim().slice(0, limits[key] || 120)
+      : '';
+  }
+  return clean;
+}
 
-  // Stock check & Secure Price calculation
-  let subtotal = 0;
-  for (const item of items) {
-    const qty = Math.max(1, parseInt(item.qty, 10) || 1);
-    const prod = db.products.find(p => p.id === item.id);
-    if (!prod) {
-      return res.status(404).json({ error: `Product "${item.name}" not found` });
-    }
-    if (item.selectedVariant && prod.variants && prod.variants.length > 0) {
-      const variant = prod.variants.find(v => v.label === item.selectedVariant);
-      if (variant) {
-        if (db.settings.trackStock !== false) {
-          if (variant.stock !== undefined && variant.stock < qty) {
-            return res.status(400).json({ error: `Sorry, only ${variant.stock} unit(s) of "${prod.name} (${item.selectedVariant})" in stock` });
-          }
-        }
-      }
-    } else {
-      if (db.settings.trackStock !== false) {
-        if (prod.stock !== undefined && prod.stock < qty) {
-          return res.status(400).json({ error: `Sorry, only ${prod.stock} unit(s) of "${prod.name}" in stock` });
-        }
-      }
-    }
-    subtotal += getCatalogItemPrice(prod, item.selectedVariant) * qty;
+function prepareOrderItems(db, items, { deductStock = false } = {}) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return { status: 400, error: 'No items provided' };
+  }
+  if (items.length > 50) {
+    return { status: 400, error: 'Order exceeds maximum of 50 distinct line items' };
   }
 
+  let subtotal = 0;
+  const sanitizedItems = [];
+  const trackStock = db.settings.trackStock !== false;
+  const stockUpdates = [];
+
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
+      return { status: 400, error: 'Invalid item format in order' };
+    }
+    const parsedQty = parseInt(rawItem.qty, 10);
+    if (!Number.isFinite(parsedQty) || parsedQty < 1 || parsedQty > 100) {
+      return { status: 400, error: 'Invalid quantity: must be between 1 and 100 per item' };
+    }
+    const prodIdx = db.products.findIndex(p => p.id === rawItem.id);
+    if (prodIdx === -1) {
+      return { status: 404, error: 'One or more requested products could not be found' };
+    }
+
+    const prod = db.products[prodIdx];
+    const selectedVariant = typeof rawItem.selectedVariant === 'string'
+      ? rawItem.selectedVariant.trim().slice(0, 100)
+      : '';
+
+    if (selectedVariant && Array.isArray(prod.variants) && prod.variants.length > 0) {
+      const vIdx = prod.variants.findIndex(v => v.label === selectedVariant);
+      if (vIdx === -1) {
+        return { status: 400, error: `Selected variant "${selectedVariant}" not found for "${prod.name}"` };
+      }
+      const variant = prod.variants[vIdx];
+      if (trackStock && variant.stock !== undefined && variant.stock < parsedQty) {
+        return { status: 400, error: `Sorry, only ${variant.stock} unit(s) of "${prod.name} (${selectedVariant})" in stock` };
+      }
+      if (deductStock && trackStock && variant.stock !== undefined) {
+        stockUpdates.push(() => {
+          db.products[prodIdx].variants[vIdx].stock = Math.max(0, Number(db.products[prodIdx].variants[vIdx].stock) - parsedQty);
+        });
+      }
+    } else if (trackStock && prod.stock !== undefined) {
+      if (prod.stock < parsedQty) {
+        return {
+          status: 400,
+          error: `Sorry, only ${prod.stock} unit${prod.stock !== 1 ? 's' : ''} of "${prod.name}" in stock`
+        };
+      }
+      if (deductStock) {
+        stockUpdates.push(() => {
+          db.products[prodIdx].stock = Math.max(0, Number(db.products[prodIdx].stock) - parsedQty);
+        });
+      }
+    }
+
+    const catalogPrice = getCatalogItemPrice(prod, selectedVariant || undefined);
+    subtotal += catalogPrice * parsedQty;
+
+    const cleanItem = pickFields(rawItem, ['variantLabel', 'variantIndex']);
+    if (cleanItem.variantLabel !== undefined) cleanItem.variantLabel = String(cleanItem.variantLabel).slice(0, 100);
+    cleanItem.id = prod.id;
+    cleanItem.name = prod.name;
+    cleanItem.category = prod.category || '';
+    cleanItem.price = catalogPrice;
+    cleanItem.qty = parsedQty;
+    cleanItem.image = sanitizeSafeUrl(String(rawItem.image || prod.image || '').slice(0, 1000));
+    if (selectedVariant) cleanItem.selectedVariant = selectedVariant;
+    sanitizedItems.push(cleanItem);
+  }
+
+  if (deductStock) {
+    for (const apply of stockUpdates) apply();
+  }
+
+  return { subtotal, sanitizedItems };
+}
+
+function calculateOrderTotals(db, subtotal, couponCode) {
   let discount = 0;
-  if (couponCode) {
+  let appliedCoupon = null;
+  if (typeof couponCode === 'string' && couponCode.trim() && couponCode.length <= 64) {
     const valResult = validatePromoCode(couponCode, subtotal);
     if (valResult.valid) {
       discount = valResult.discount;
+      appliedCoupon = valResult.coupon;
     }
   }
 
   const shippingRate = db.settings.shippingRate !== undefined ? Number(db.settings.shippingRate) : 60;
   const shippingThreshold = db.settings.shippingThreshold !== undefined ? Number(db.settings.shippingThreshold) : 999;
   const shipping = subtotal >= shippingThreshold ? 0 : shippingRate;
-  
+
   const taxableAmount = Math.max(0, subtotal - discount);
   const otherCharges = db.settings.otherCharges !== undefined ? Number(db.settings.otherCharges) : 0;
   const otherChargesType = db.settings.otherChargesType || 'flat';
-  const otherChargesAmount = otherChargesType === 'percentage' 
-    ? Math.round(taxableAmount * (otherCharges / 100)) 
+  const otherChargesAmount = otherChargesType === 'percentage'
+    ? Math.round(taxableAmount * (otherCharges / 100))
     : otherCharges;
   const grandTotal = taxableAmount + shipping + otherChargesAmount;
 
+  return { discount, appliedCoupon, shipping, otherCharges, otherChargesType, otherChargesAmount, grandTotal };
+}
+
+// ── Razorpay Online Payment Routes ──────────────────────────
+// 1. Create Razorpay order (secure, server-side calculations)
+app.post('/api/payment/create-order', checkoutLimiter, (req, res) => {
+  const db = readDB();
+  const { items, couponCode } = req.body;
+  const prep = prepareOrderItems(db, items, { deductStock: false });
+  if (prep.error) return res.status(prep.status).json({ error: prep.error });
+
+  const { grandTotal } = calculateOrderTotals(db, prep.subtotal, couponCode);
+  const amountPaisa = Math.round(grandTotal * 100);
+  if (!Number.isFinite(amountPaisa) || amountPaisa <= 0) {
+    return res.status(400).json({ error: 'Order total must be greater than zero' });
+  }
+
   const options = {
-    amount: grandTotal * 100, // amount in paisa
+    amount: amountPaisa, // amount in paisa
     currency: 'INR',
     receipt: `receipt_order_${Date.now()}`
   };
@@ -3039,6 +3351,9 @@ app.post('/api/payment/create-order', checkoutLimiter, (req, res) => {
       }
       return res.status(500).json({ error: 'Failed to create payment order: ' + errMsg });
     }
+    if (order && order.id) {
+      trackPendingPaymentOrder(order.id, amountPaisa, 'INR');
+    }
     res.json({
       success: true,
       keyId: db.settings.razorpayKeyId || process.env.RAZORPAY_KEY_ID || '',
@@ -3047,8 +3362,8 @@ app.post('/api/payment/create-order', checkoutLimiter, (req, res) => {
   });
 });
 
-// 2. Cryptographically verify signature & place order
-app.post('/api/payment/verify', (req, res) => {
+// 2. Cryptographically verify signature, verify Razorpay amount/status, & place order
+app.post('/api/payment/verify', checkoutLimiter, async (req, res) => {
   const db = readDB();
   db.orders = db.orders || [];
   const {
@@ -3060,118 +3375,97 @@ app.post('/api/payment/verify', (req, res) => {
     couponCode
   } = req.body;
 
-  if (!razorpay_payment_id || !razorpay_order_id || !razorpay_signature) {
+  if (typeof razorpay_payment_id !== 'string' || typeof razorpay_order_id !== 'string' || typeof razorpay_signature !== 'string') {
     return res.status(400).json({ error: 'Payment details are incomplete' });
+  }
+  const cleanPaymentId = razorpay_payment_id.trim();
+  const cleanOrderId = razorpay_order_id.trim();
+  const cleanSignature = razorpay_signature.trim();
+  if (!cleanPaymentId || !cleanOrderId || !cleanSignature || cleanPaymentId.length > 128 || cleanOrderId.length > 128 || cleanSignature.length > 256) {
+    return res.status(400).json({ error: 'Invalid payment verification parameters' });
   }
 
   // Payment ID Replay Protection
-  const alreadyUsedPayment = db.orders.some(o => o.paymentId === razorpay_payment_id);
-  if (alreadyUsedPayment) {
+  if (db.orders.some(o => o.paymentId === cleanPaymentId)) {
     return res.status(400).json({ error: 'This payment transaction has already been verified for an order.' });
   }
 
   // Cryptographic SHA-256 HMAC verification
   const keySecret = db.settings.razorpayKeySecret || process.env.RAZORPAY_KEY_SECRET || '';
+  if (!keySecret) {
+    return res.status(503).json({ error: 'Online payment gateway secret is not configured.' });
+  }
   const hmac = crypto.createHmac('sha256', keySecret);
-  hmac.update(razorpay_order_id + "|" + razorpay_payment_id);
+  hmac.update(`${cleanOrderId}|${cleanPaymentId}`);
   const generatedSignature = hmac.digest('hex');
 
-  if (generatedSignature !== razorpay_signature) {
+  if (!safeStringEqual(generatedSignature, cleanSignature)) {
     return res.status(400).json({ error: 'Signature verification failed! Potential tampering detected.' });
   }
 
-  // Signature verified successfully! Create order and deduct stock
-  if (!items || !items.length) return res.status(400).json({ error: 'No items provided' });
+  // Pre-validate items, stock, and exact expected total before contacting Razorpay API
+  const preCheck = prepareOrderItems(db, items, { deductStock: false });
+  if (preCheck.error) return res.status(preCheck.status).json({ error: preCheck.error });
 
-  // Stock deduction & Secure Server-Side Price Verification
-  let calculatedSubtotal = 0;
-  for (const item of items) {
-    item.qty = Math.max(1, parseInt(item.qty, 10) || 1);
-    const prodIdx = db.products.findIndex(p => p.id === item.id);
-    if (prodIdx === -1) {
-      return res.status(400).json({ error: `Product "${item.name}" not found` });
-    }
-    const prod = db.products[prodIdx];
-    const catalogPrice = getCatalogItemPrice(prod, item.selectedVariant);
-    item.price = catalogPrice; // Enforce verified catalog price
+  const totals = calculateOrderTotals(db, preCheck.subtotal, couponCode);
+  const expectedPaisa = Math.round(totals.grandTotal * 100);
 
-    if (item.selectedVariant && prod.variants && prod.variants.length > 0) {
-      const vIdx = prod.variants.findIndex(v => v.label === item.selectedVariant);
-      if (vIdx !== -1) {
-        const variant = prod.variants[vIdx];
-        if (db.settings.trackStock !== false) {
-          if (variant.stock !== undefined && variant.stock < item.qty) {
-            return res.status(400).json({ error: `Sorry, only ${variant.stock} unit(s) of "${prod.name} (${item.selectedVariant})" in stock` });
-          }
-          if (variant.stock !== undefined) {
-            db.products[prodIdx].variants[vIdx].stock = Math.max(0, variant.stock - item.qty);
-          }
-        }
-      }
-    } else {
-      if (db.settings.trackStock !== false) {
-        if (prod.stock !== undefined && prod.stock < item.qty) {
-          return res.status(400).json({ error: `Sorry, only ${prod.stock} unit(s) of "${prod.name}" in stock` });
-        }
-        if (prod.stock !== undefined) {
-          db.products[prodIdx].stock = Math.max(0, prod.stock - item.qty);
-        }
-      }
-    }
-    calculatedSubtotal += catalogPrice * item.qty;
+  // Check locally tracked pending order first if still in memory
+  const pendingOrder = pendingPaymentOrders.get(cleanOrderId);
+  if (pendingOrder && (pendingOrder.amountPaisa !== expectedPaisa || pendingOrder.currency !== 'INR')) {
+    return res.status(400).json({ error: 'Payment amount mismatch detected against server order total.' });
   }
+
+  // Verify live amount, currency, and captured/authorized status directly with Razorpay
+  try {
+    const client = getRazorpayClient();
+    const [rzpOrder, rzpPayment] = await Promise.all([
+      client.orders.fetch(cleanOrderId),
+      client.payments.fetch(cleanPaymentId)
+    ]);
+    if (!rzpOrder || !rzpPayment ||
+        Number(rzpOrder.amount) !== expectedPaisa ||
+        String(rzpOrder.currency).toUpperCase() !== 'INR' ||
+        rzpPayment.order_id !== cleanOrderId ||
+        Number(rzpPayment.amount) !== expectedPaisa ||
+        !['captured', 'authorized'].includes(String(rzpPayment.status).toLowerCase())) {
+      return res.status(400).json({ error: 'Payment amount or settlement status verification failed.' });
+    }
+  } catch (verifyErr) {
+    console.error('❌ Razorpay live verification error:', verifyErr.message);
+    return res.status(502).json({ error: 'Unable to confirm payment settlement with Razorpay. Please try again.' });
+  }
+
+  // Apply stock deduction once all cryptographic and gateway checks succeed
+  const finalPrep = prepareOrderItems(db, items, { deductStock: true });
+  if (finalPrep.error) return res.status(finalPrep.status).json({ error: finalPrep.error });
+  pendingPaymentOrders.delete(cleanOrderId);
 
   const loggedInUser = getUserFromRequest(req);
-  const itemTotal = calculatedSubtotal;
-
-  let discount = 0;
-  let appliedCoupon = null;
-  if (couponCode) {
-    const valResult = validatePromoCode(couponCode, itemTotal);
-    if (valResult.valid) {
-      discount = valResult.discount;
-      appliedCoupon = valResult.coupon;
-    }
-  }
-
-  const shippingRate = db.settings.shippingRate !== undefined ? Number(db.settings.shippingRate) : 60;
-  const shippingThreshold = db.settings.shippingThreshold !== undefined ? Number(db.settings.shippingThreshold) : 999;
-  const shipping = itemTotal >= shippingThreshold ? 0 : shippingRate;
-  
-  const taxableAmount = Math.max(0, itemTotal - discount);
-  const otherCharges = db.settings.otherCharges !== undefined ? Number(db.settings.otherCharges) : 0;
-  const otherChargesType = db.settings.otherChargesType || 'flat';
-  const otherChargesAmount = otherChargesType === 'percentage' 
-    ? Math.round(taxableAmount * (otherCharges / 100)) 
-    : otherCharges;
-  const grandTotal = taxableAmount + shipping + otherChargesAmount;
-
   const order = {
     id: nextId(db.orders),
     userId: loggedInUser ? loggedInUser.userId : null,
-    items,
-    customer: customer || {},
-    total: itemTotal,
-    discount,
-    couponCode: appliedCoupon ? appliedCoupon.code : null,
-    shipping,
-    otherCharges,
-    otherChargesType,
-    otherChargesAmount,
-    grandTotal,
+    items: finalPrep.sanitizedItems,
+    customer: sanitizeOrderCustomer(customer),
+    total: finalPrep.subtotal,
+    discount: totals.discount,
+    couponCode: totals.appliedCoupon ? totals.appliedCoupon.code : null,
+    shipping: totals.shipping,
+    otherCharges: totals.otherCharges,
+    otherChargesType: totals.otherChargesType,
+    otherChargesAmount: totals.otherChargesAmount,
+    grandTotal: totals.grandTotal,
     status: 'confirmed', // immediately confirmed since paid!
     paymentStatus: 'Paid (Razorpay)',
-    paymentId: razorpay_payment_id,
+    paymentId: cleanPaymentId,
+    razorpayOrderId: cleanOrderId,
     createdAt: new Date().toISOString()
   };
 
   db.orders.push(order);
   writeDB(db);
 
-  // Trigger admin email alert asynchronously
   sendAdminEmailNotification(order);
-
-  // Trigger customer email confirmation asynchronously
   sendCustomerOrderConfirmation(order);
 
   res.json({
@@ -3189,95 +3483,35 @@ app.post('/api/payment/verify', (req, res) => {
 app.post('/api/orders', checkoutLimiter, (req, res) => {
   const db = readDB();
   db.users = db.users || [];
-  const { items, customer } = req.body;
-  if (!items || !items.length) return res.status(400).json({ error: 'No items' });
+  const { items, customer, couponCode } = req.body;
 
-  // ── Stock validation, sanitization & catalog price enforcement ─────────────────────────
-  let calculatedSubtotal = 0;
-  for (const item of items) {
-    item.qty = Math.max(1, parseInt(item.qty, 10) || 1);
-    const prodIdx = db.products.findIndex(p => p.id === item.id);
-    if (prodIdx === -1) {
-      return res.status(400).json({ error: `Product "${item.name}" not found` });
-    }
-    const prod = db.products[prodIdx];
-    const catalogPrice = getCatalogItemPrice(prod, item.selectedVariant);
-    item.price = catalogPrice; // Enforce catalog price
+  const prep = prepareOrderItems(db, items, { deductStock: true });
+  if (prep.error) return res.status(prep.status).json({ error: prep.error });
 
-    if (item.selectedVariant && prod.variants && prod.variants.length > 0) {
-      const vIdx = prod.variants.findIndex(v => v.label === item.selectedVariant);
-      if (vIdx !== -1) {
-        const variant = prod.variants[vIdx];
-        if (db.settings.trackStock !== false) {
-          if (variant.stock !== undefined && variant.stock < item.qty) {
-            return res.status(400).json({ error: `Sorry, only ${variant.stock} unit(s) of "${prod.name} (${item.selectedVariant})" in stock` });
-          }
-          if (variant.stock !== undefined) {
-            db.products[prodIdx].variants[vIdx].stock = Math.max(0, variant.stock - item.qty);
-          }
-        }
-      }
-    } else {
-      if (db.settings.trackStock !== false) {
-        if (prod.stock !== undefined && prod.stock < item.qty) {
-          return res.status(400).json({
-            error: `Sorry, only ${prod.stock} unit${prod.stock !== 1 ? 's' : ''} of "${prod.name}" in stock`
-          });
-        }
-        // Decrease stock
-        if (prod.stock !== undefined) {
-          db.products[prodIdx].stock = Math.max(0, prod.stock - item.qty);
-        }
-      }
-    }
-    calculatedSubtotal += catalogPrice * item.qty;
-  }
-
+  const totals = calculateOrderTotals(db, prep.subtotal, couponCode);
   const loggedInUser = getUserFromRequest(req);
-  const itemTotal = calculatedSubtotal;
 
-  let discount = 0;
-  let appliedCoupon = null;
-  const { couponCode } = req.body;
-  if (couponCode) {
-    const valResult = validatePromoCode(couponCode, itemTotal);
-    if (valResult.valid) {
-      discount = valResult.discount;
-      appliedCoupon = valResult.coupon;
-    }
-  }
-
-  const shippingRate = db.settings.shippingRate !== undefined ? Number(db.settings.shippingRate) : 60;
-  const shippingThreshold = db.settings.shippingThreshold !== undefined ? Number(db.settings.shippingThreshold) : 999;
-  const shipping = itemTotal >= shippingThreshold ? 0 : shippingRate;
-  
-  const taxableAmount = Math.max(0, itemTotal - discount);
-  const otherCharges = db.settings.otherCharges !== undefined ? Number(db.settings.otherCharges) : 0;
-  const otherChargesType = db.settings.otherChargesType || 'flat';
-  const otherChargesAmount = otherChargesType === 'percentage' 
-    ? Math.round(taxableAmount * (otherCharges / 100)) 
-    : otherCharges;
-  const grandTotal = taxableAmount + shipping + otherChargesAmount;
-
-  const isUpi = req.body.paymentMethod === 'upi';
-  const paymentMethod = isUpi ? 'upi' : (req.body.paymentMethod || 'cod');
+  const rawMethod = typeof req.body.paymentMethod === 'string' ? req.body.paymentMethod.trim().toLowerCase() : 'cod';
+  const allowedPaymentMethods = new Set(['upi', 'cod', 'whatsapp']);
+  const paymentMethod = allowedPaymentMethods.has(rawMethod) ? rawMethod : 'cod';
+  const isUpi = paymentMethod === 'upi';
   const paymentStatus = isUpi ? 'Pending Verification (UPI)' : 'Pending (WhatsApp Inquiry)';
-  const upiTransactionId = (req.body.upiTransactionId || '').trim();
-  const upiProofUrl = (req.body.upiProofUrl || '').trim();
+  const upiTransactionId = typeof req.body.upiTransactionId === 'string' ? req.body.upiTransactionId.trim().slice(0, 120) : '';
+  const upiProofUrl = sanitizeSafeUrl(typeof req.body.upiProofUrl === 'string' ? req.body.upiProofUrl.trim().slice(0, 1000) : '');
 
   const order = {
     id: nextId(db.orders),
     userId: loggedInUser ? loggedInUser.userId : null,
-    items,
-    customer: customer || {},
-    total: itemTotal,
-    discount,
-    couponCode: appliedCoupon ? appliedCoupon.code : null,
-    shipping,
-    otherCharges,
-    otherChargesType,
-    otherChargesAmount,
-    grandTotal,
+    items: prep.sanitizedItems,
+    customer: sanitizeOrderCustomer(customer),
+    total: prep.subtotal,
+    discount: totals.discount,
+    couponCode: totals.appliedCoupon ? totals.appliedCoupon.code : null,
+    shipping: totals.shipping,
+    otherCharges: totals.otherCharges,
+    otherChargesType: totals.otherChargesType,
+    otherChargesAmount: totals.otherChargesAmount,
+    grandTotal: totals.grandTotal,
     paymentMethod,
     paymentStatus,
     upiTransactionId: upiTransactionId || null,
@@ -3288,10 +3522,7 @@ app.post('/api/orders', checkoutLimiter, (req, res) => {
   db.orders.push(order);
   writeDB(db);
 
-  // Trigger admin email alert
   sendAdminEmailNotification(order);
-
-  // Trigger customer confirmation email (COD order)
   sendCustomerOrderConfirmation(order);
 
   res.json({
@@ -3546,9 +3777,18 @@ app.post('/api/admin/security/test-attack', requireAdmin, (req, res) => {
 app.post('/api/admin/ip-block', requireAdmin, (req, res) => {
   const db = readDB();
   const { ip } = req.body;
-  if (!ip) return res.status(400).json({ error: 'IP address is required' });
+  if (typeof ip !== 'string' || !ip.trim()) {
+    return res.status(400).json({ error: 'IP address is required' });
+  }
 
-  const cleanIp = ip.trim();
+  const cleanIp = normalizeClientIp(ip.trim());
+  if (!cleanIp || !net.isIP(cleanIp)) {
+    return res.status(400).json({ error: 'Please provide a valid IPv4 or IPv6 address' });
+  }
+  if (isWhitelistedIp(cleanIp)) {
+    return res.status(400).json({ error: 'Cannot block loopback or whitelisted IP address' });
+  }
+
   db.blockedIps = db.blockedIps || [];
   if (!db.blockedIps.includes(cleanIp)) {
     db.blockedIps.push(cleanIp);
@@ -3563,32 +3803,38 @@ app.post('/api/admin/ip-block', requireAdmin, (req, res) => {
 app.post('/api/admin/ip-unblock', requireAdmin, (req, res) => {
   const db = readDB();
   const { ip } = req.body;
-  if (!ip) return res.status(400).json({ error: 'IP address is required' });
+  if (typeof ip !== 'string' || !ip.trim()) {
+    return res.status(400).json({ error: 'IP address is required' });
+  }
 
-  const cleanIp = ip.trim();
+  const rawIp = ip.trim().slice(0, 128);
+  const normalizedIp = normalizeClientIp(rawIp);
   db.blockedIps = db.blockedIps || [];
-  const idx = db.blockedIps.indexOf(cleanIp);
-  if (idx !== -1) {
-    db.blockedIps.splice(idx, 1);
+  const beforeLen = db.blockedIps.length;
+  db.blockedIps = db.blockedIps.filter(entry => entry !== rawIp && normalizeClientIp(entry) !== normalizedIp);
+  if (db.blockedIps.length !== beforeLen) {
     writeDB(db);
-    logSecurityEvent(cleanIp, 'MANUALLY_UNBLOCKED', 'IP address manually unblocked by administrator');
+    logSecurityEvent(normalizedIp || rawIp, 'MANUALLY_UNBLOCKED', 'IP address manually unblocked by administrator');
   }
 
   res.json({ success: true, blockedIps: db.blockedIps });
 });
 
-// Emergency public endpoint to unblock current client IP (useful if locked out)
-app.get('/api/security/unblock-me', (req, res) => {
-  const token = req.query.token || '';
-  const adminUnblockSecret = process.env.UNBLOCK_SECRET || 'rk-unblock-2024';
-  if (token !== adminUnblockSecret) {
+// Emergency public endpoint to unblock current client IP (requires strong UNBLOCK_SECRET env var)
+app.get('/api/security/unblock-me', authLimiter, (req, res) => {
+  const adminUnblockSecret = process.env.UNBLOCK_SECRET;
+  if (!adminUnblockSecret || adminUnblockSecret.length < 16) {
+    return res.status(403).send('<h1>403 Forbidden</h1><p>Access denied. Emergency unblock is not configured on this server.</p>');
+  }
+  const token = typeof req.query.token === 'string' ? req.query.token : '';
+  if (!safeStringEqual(token, adminUnblockSecret)) {
     return res.status(403).send('<h1>403 Forbidden</h1><p>Access denied. Please provide the correct admin token.</p>');
   }
-  const clientIp = normalizeClientIp(req.headers['x-forwarded-for'] || req.ip || req.socket.remoteAddress || '');
+  const clientIp = getClientIp(req);
   const db = readDB();
   db.blockedIps = (db.blockedIps || []).filter(ip => ip !== clientIp && normalizeClientIp(ip) !== clientIp);
   writeDB(db);
-  res.send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>IP Unblocked</title><style>body{font-family:sans-serif;text-align:center;padding:50px;background:#f9fafb;color:#1e293b}a{color:#0f766e;font-weight:bold;text-decoration:none}.card{background:#fff;max-width:500px;margin:auto;padding:40px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.1)}</style></head><body><div class="card"><h1 style="color:#0f766e">✅ IP Unblocked!</h1><p>Your IP address (<strong>${clientIp}</strong>) has been successfully removed from the blocklist.</p><p><a href="/">Click here to return to RK Resin Art</a></p></div></body></html>`);
+  res.send(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>IP Unblocked</title><style>body{font-family:sans-serif;text-align:center;padding:50px;background:#f9fafb;color:#1e293b}a{color:#0f766e;font-weight:bold;text-decoration:none}.card{background:#fff;max-width:500px;margin:auto;padding:40px;border-radius:12px;box-shadow:0 4px 12px rgba(0,0,0,0.1)}</style></head><body><div class="card"><h1 style="color:#0f766e">✅ IP Unblocked!</h1><p>Your IP address (<strong>${escapeHtml(clientIp)}</strong>) has been successfully removed from the blocklist.</p><p><a href="/">Click here to return to RK Resin Art</a></p></div></body></html>`);
 });
 
 
@@ -3630,20 +3876,33 @@ app.get('/api/admin/settings', requireAdmin, (req, res) => {
 // UPDATE announce bar & settings
 app.put('/api/admin/settings', requireAdmin, (req, res) => {
   const db = readDB();
-  if (req.body.announce !== undefined) db.settings.announce = req.body.announce;
+  if (req.body.announce !== undefined) db.settings.announce = String(req.body.announce).slice(0, 1000);
   if (req.body.cartEnabled !== undefined) db.settings.cartEnabled = !!req.body.cartEnabled;
   if (req.body.trackStock !== undefined) db.settings.trackStock = !!req.body.trackStock;
-  if (req.body.shippingRate !== undefined) db.settings.shippingRate = Number(req.body.shippingRate);
-  if (req.body.shippingThreshold !== undefined) db.settings.shippingThreshold = Number(req.body.shippingThreshold);
-  if (req.body.otherCharges !== undefined) db.settings.otherCharges = Number(req.body.otherCharges);
-  if (req.body.otherChargesType !== undefined) db.settings.otherChargesType = req.body.otherChargesType;
+  if (req.body.shippingRate !== undefined && Number.isFinite(Number(req.body.shippingRate)) && Number(req.body.shippingRate) >= 0) {
+    db.settings.shippingRate = Number(req.body.shippingRate);
+  }
+  if (req.body.shippingThreshold !== undefined && Number.isFinite(Number(req.body.shippingThreshold)) && Number(req.body.shippingThreshold) >= 0) {
+    db.settings.shippingThreshold = Number(req.body.shippingThreshold);
+  }
+  if (req.body.otherCharges !== undefined && Number.isFinite(Number(req.body.otherCharges)) && Number(req.body.otherCharges) >= 0) {
+    db.settings.otherCharges = Number(req.body.otherCharges);
+  }
+  if (req.body.otherChargesType !== undefined && ['flat', 'percentage'].includes(String(req.body.otherChargesType))) {
+    db.settings.otherChargesType = String(req.body.otherChargesType);
+  }
   if (req.body.razorpayEnabled !== undefined) db.settings.razorpayEnabled = !!req.body.razorpayEnabled;
   if (req.body.upiEnabled !== undefined) db.settings.upiEnabled = !!req.body.upiEnabled;
-  if (req.body.upiId !== undefined) db.settings.upiId = String(req.body.upiId).trim();
-  if (req.body.upiPayeeName !== undefined) db.settings.upiPayeeName = String(req.body.upiPayeeName).trim();
-  if (req.body.upiQrImageUrl !== undefined) db.settings.upiQrImageUrl = String(req.body.upiQrImageUrl).trim();
-  if (req.body.termsCriteria !== undefined) db.settings.termsCriteria = req.body.termsCriteria;
-  if (req.body.customTermsNotes !== undefined) db.settings.customTermsNotes = String(req.body.customTermsNotes).trim();
+  if (req.body.upiId !== undefined) db.settings.upiId = String(req.body.upiId).trim().slice(0, 120);
+  if (req.body.upiPayeeName !== undefined) db.settings.upiPayeeName = String(req.body.upiPayeeName).trim().slice(0, 120);
+  if (req.body.upiQrImageUrl !== undefined) {
+    const cleanQr = sanitizeSafeUrl(String(req.body.upiQrImageUrl).trim());
+    if (cleanQr) db.settings.upiQrImageUrl = cleanQr;
+  }
+  if (req.body.termsCriteria !== undefined && req.body.termsCriteria && typeof req.body.termsCriteria === 'object' && !Array.isArray(req.body.termsCriteria)) {
+    db.settings.termsCriteria = stripUnsafeKeys(req.body.termsCriteria);
+  }
+  if (req.body.customTermsNotes !== undefined) db.settings.customTermsNotes = String(req.body.customTermsNotes).trim().slice(0, 5000);
   writeDB(db);
   res.json({ success: true });
 });
@@ -3669,6 +3928,12 @@ async function processUploadedImage(req, res) {
     }
     if (!req.file) return res.status(400).json({ error: 'No image uploaded' });
 
+    // Magic-byte signature validation before any further processing
+    if (!hasValidImageMagicBytes(req.file.path)) {
+      try { fs.unlinkSync(req.file.path); } catch (_) {}
+      return res.status(400).json({ error: 'Invalid or unrecognized image file content. Only valid JPG, PNG, WebP, or HEIC images are allowed.' });
+    }
+
     // ── HEIC/HEIF → JPEG conversion ────────────────────────────
     const originalExt = path.extname(req.file.originalname).toLowerCase();
     const isHeic = HEIC_EXTS.has(originalExt) ||
@@ -3692,14 +3957,19 @@ async function processUploadedImage(req, res) {
       } catch (convErr) {
         try { fs.unlinkSync(req.file.path); } catch (_) {}
         console.error('❌ HEIC conversion failed:', convErr.message);
-        return res.status(500).json({ error: 'Failed to convert HEIC image: ' + convErr.message });
+        return res.status(400).json({ error: 'Failed to decode HEIC image' });
       }
     }
 
-    // ── Compress ALL images to ≤ 1 MB using sharp ──────────────
+    // ── Decode, validate & compress images to ≤ 1 MB using sharp ──
     if (sharp) {
       try {
         const filePath  = req.file.path;
+        const meta      = await sharp(filePath).metadata();
+        const allowedFormats = new Set(['jpeg', 'png', 'webp', 'heif', 'heic']);
+        if (!meta || !allowedFormats.has(String(meta.format || '').toLowerCase())) {
+          throw new Error('Unsupported decoded image format');
+        }
         const fileExt   = path.extname(req.file.filename).toLowerCase();
         const TARGET    = 1 * 1024 * 1024; // 1 MB
         let quality     = 82;
@@ -3726,7 +3996,9 @@ async function processUploadedImage(req, res) {
         const finalKB = Math.round(outputBuf.length / 1024);
         console.log(`🗜️ Image compressed to ${finalKB} KB (q${quality + 12}) → ${req.file.filename}`);
       } catch (compErr) {
-        console.error('⚠️ Image compression step failed:', compErr.message);
+        try { fs.unlinkSync(req.file.path); } catch (_) {}
+        console.error('⚠️ Image verification/compression failed:', compErr.message);
+        return res.status(400).json({ error: 'Uploaded file is not a valid image' });
       }
     }
 
@@ -3834,6 +4106,68 @@ app.post('/api/upload/payment-proof', checkoutLimiter, (req, res) => {
   processUploadedImage(req, res);
 });
 
+function sanitizeBannerInput(body) {
+  const clean = pickFields(body, ['imageUrl', 'desktopImageUrl', 'mobileImageUrl', 'title', 'subtitle', 'link', 'category', 'active']);
+  for (const urlKey of ['imageUrl', 'desktopImageUrl', 'mobileImageUrl', 'link']) {
+    if (clean[urlKey] !== undefined) {
+      clean[urlKey] = sanitizeSafeUrl(String(clean[urlKey] || ''));
+    }
+  }
+  return clean;
+}
+
+function sanitizeProductInput(body) {
+  const clean = pickFields(body, [
+    'name', 'price', 'originalPrice', 'offerPrice', 'category', 'stock', 'emoji',
+    'badge', 'description', 'imageUrl', 'images', 'imgRatio', 'variantLabel',
+    'variants', 'hasCommonVariantImages', 'unit', 'swatchColor'
+  ]);
+  if (clean.price !== undefined && clean.price !== null) {
+    const p = Number(clean.price);
+    if (!Number.isFinite(p) || p < 0) return { error: 'Product price must be a valid non-negative number' };
+    clean.price = p;
+  }
+  if (clean.originalPrice !== undefined && clean.originalPrice !== null && clean.originalPrice !== '') {
+    const op = Number(clean.originalPrice);
+    if (!Number.isFinite(op) || op < 0) return { error: 'Original price must be a valid non-negative number' };
+    clean.originalPrice = op;
+  }
+  if (clean.offerPrice !== undefined && clean.offerPrice !== null && clean.offerPrice !== '') {
+    const ofp = Number(clean.offerPrice);
+    if (!Number.isFinite(ofp) || ofp < 0) return { error: 'Offer price must be a valid non-negative number' };
+    clean.offerPrice = ofp;
+  }
+  if (clean.stock !== undefined && clean.stock !== null) {
+    const st = Number(clean.stock);
+    if (!Number.isFinite(st) || st < 0) return { error: 'Product stock must be a valid non-negative number' };
+    clean.stock = Math.floor(st);
+  }
+  if (clean.imageUrl !== undefined) {
+    clean.imageUrl = sanitizeSafeUrl(String(clean.imageUrl || ''));
+  }
+  if (Array.isArray(clean.images)) {
+    clean.images = clean.images.map(u => sanitizeSafeUrl(String(u || ''))).filter(Boolean).slice(0, 20);
+  }
+  if (Array.isArray(clean.variants)) {
+    clean.variants = clean.variants.filter(v => v && typeof v === 'object').map(v => {
+      const cv = pickFields(v, ['label', 'price', 'originalPrice', 'stock', 'imageUrl', 'images']);
+      if (cv.label !== undefined) cv.label = String(cv.label).slice(0, 120);
+      if (cv.price !== undefined && cv.price !== null && cv.price !== '') {
+        cv.price = Math.max(0, Number(cv.price) || 0);
+      }
+      if (cv.stock !== undefined && cv.stock !== null && cv.stock !== '') {
+        cv.stock = Math.max(0, Math.floor(Number(cv.stock) || 0));
+      }
+      if (cv.imageUrl !== undefined) cv.imageUrl = sanitizeSafeUrl(String(cv.imageUrl || ''));
+      if (Array.isArray(cv.images)) {
+        cv.images = cv.images.map(u => sanitizeSafeUrl(String(u || ''))).filter(Boolean).slice(0, 20);
+      }
+      return cv;
+    });
+  }
+  return { data: clean };
+}
+
 // BANNERS CRUD
 const handleAddBanner = (req, res) => {
   const db = readDB();
@@ -3841,7 +4175,7 @@ const handleAddBanner = (req, res) => {
   if (db.banners.length >= 3) {
     return res.status(400).json({ error: 'Maximum 3 banners allowed. Please delete or edit an existing banner.' });
   }
-  const banner = { id: nextId(db.banners), ...req.body };
+  const banner = { id: nextId(db.banners), ...sanitizeBannerInput(req.body) };
   db.banners.push(banner);
   writeDB(db);
   res.json(banner);
@@ -3852,7 +4186,7 @@ const handleUpdateBanner = (req, res) => {
   const bannerId = req.params.id;
   const idx = (db.banners || []).findIndex(b => String(b.id) === String(bannerId) || Number(b.id) === Number(bannerId));
   if (idx === -1) return res.status(404).json({ error: 'Banner not found' });
-  db.banners[idx] = { ...db.banners[idx], ...req.body };
+  db.banners[idx] = { ...db.banners[idx], ...sanitizeBannerInput(req.body) };
   writeDB(db);
   res.json(db.banners[idx]);
 };
@@ -3897,7 +4231,9 @@ app.put('/api/admin/nav/reorder', requireAdmin, (req, res) => {
 });
 app.post('/api/admin/nav', requireAdmin, (req, res) => {
   const db = readDB();
-  const link = { id: nextId(db.navLinks), ...req.body };
+  const cleanNav = pickFields(req.body, ['label', 'row', 'featured', 'url', 'category', 'type']);
+  if (cleanNav.url !== undefined) cleanNav.url = sanitizeSafeUrl(String(cleanNav.url || ''));
+  const link = { id: nextId(db.navLinks), ...cleanNav };
   db.navLinks.push(link);
   writeDB(db);
   res.json(link);
@@ -3907,7 +4243,9 @@ app.put('/api/admin/nav/:id', requireAdmin, (req, res) => {
   const navId = req.params.id;
   const idx = db.navLinks.findIndex(n => String(n.id) === String(navId) || Number(n.id) === Number(navId));
   if (idx === -1) return res.status(404).json({ error: 'Navigation link not found' });
-  db.navLinks[idx] = { ...db.navLinks[idx], ...req.body };
+  const cleanNav = pickFields(req.body, ['label', 'row', 'featured', 'url', 'category', 'type']);
+  if (cleanNav.url !== undefined) cleanNav.url = sanitizeSafeUrl(String(cleanNav.url || ''));
+  db.navLinks[idx] = { ...db.navLinks[idx], ...cleanNav };
   writeDB(db);
   res.json(db.navLinks[idx]);
 });
@@ -3942,7 +4280,9 @@ app.put('/api/admin/categories/reorder', requireAdmin, (req, res) => {
 });
 app.post('/api/admin/categories', requireAdmin, (req, res) => {
   const db = readDB();
-  const cat = { id: nextId(db.categories), ...req.body };
+  const cleanCat = pickFields(req.body, ['name', 'emoji', 'color', 'imageUrl']);
+  if (cleanCat.imageUrl !== undefined) cleanCat.imageUrl = sanitizeSafeUrl(String(cleanCat.imageUrl || ''));
+  const cat = { id: nextId(db.categories), ...cleanCat };
   db.categories.push(cat);
   writeDB(db);
   res.json(cat);
@@ -3952,7 +4292,9 @@ app.put('/api/admin/categories/:id', requireAdmin, (req, res) => {
   const catId = req.params.id;
   const idx = db.categories.findIndex(c => String(c.id) === String(catId) || Number(c.id) === Number(catId));
   if (idx === -1) return res.status(404).json({ error: 'Category not found' });
-  db.categories[idx] = { ...db.categories[idx], ...req.body };
+  const cleanCat = pickFields(req.body, ['name', 'emoji', 'color', 'imageUrl']);
+  if (cleanCat.imageUrl !== undefined) cleanCat.imageUrl = sanitizeSafeUrl(String(cleanCat.imageUrl || ''));
+  db.categories[idx] = { ...db.categories[idx], ...cleanCat };
   writeDB(db);
   res.json(db.categories[idx]);
 });
@@ -3976,11 +4318,16 @@ app.post('/api/admin/coupons', requireAdmin, (req, res) => {
   db.coupons = db.coupons || [];
   const { code, type, value, minPurchase } = req.body;
 
-  if (!code || !type || value === undefined) {
+  if (typeof code !== 'string' || !code.trim() || typeof type !== 'string' || value === undefined) {
     return res.status(400).json({ error: 'Code, type and value are required' });
   }
+  const numVal = Number(value);
+  const numMin = minPurchase ? Number(minPurchase) : 0;
+  if (!Number.isFinite(numVal) || numVal < 0 || !Number.isFinite(numMin) || numMin < 0) {
+    return res.status(400).json({ error: 'Coupon value and minimum purchase must be valid non-negative numbers' });
+  }
 
-  const uppercaseCode = String(code).trim().toUpperCase();
+  const uppercaseCode = code.trim().toUpperCase().slice(0, 40);
   if (db.coupons.some(c => c.code === uppercaseCode)) {
     return res.status(400).json({ error: 'A coupon with this code already exists' });
   }
@@ -3988,9 +4335,9 @@ app.post('/api/admin/coupons', requireAdmin, (req, res) => {
   const coupon = {
     id: nextId(db.coupons),
     code: uppercaseCode,
-    type,
-    value: Number(value),
-    minPurchase: minPurchase ? Number(minPurchase) : 0,
+    type: type.trim().slice(0, 24),
+    value: numVal,
+    minPurchase: numMin,
     isActive: true,
     createdAt: new Date().toISOString()
   };
@@ -4015,22 +4362,26 @@ app.delete('/api/admin/coupons/:id', requireAdmin, (req, res) => {
 
 // PRODUCTS CRUD
 app.post('/api/admin/products', requireAdmin, (req, res) => {
+  const parsed = sanitizeProductInput(req.body);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
   const db = readDB();
-  const prod = { id: nextId(db.products), stock: 0, ...req.body };
+  const prod = { id: nextId(db.products), stock: 0, ...parsed.data };
   db.products.push(prod);
   writeDB(db);
   res.json(prod);
 });
 app.put('/api/admin/products/:id', requireAdmin, (req, res) => {
+  const parsed = sanitizeProductInput(req.body);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
   const db = readDB();
   const productId = req.params.id;
   const idx = db.products.findIndex(p => String(p.id) === String(productId) || Number(p.id) === Number(productId));
   if (idx === -1) return res.status(404).json({ error: 'Product not found' });
 
   const oldStock = Number(db.products[idx].stock) || 0;
-  const newStock = Number(req.body.stock) || 0;
+  const newStock = parsed.data.stock !== undefined ? Number(parsed.data.stock) || 0 : oldStock;
 
-  db.products[idx] = { ...db.products[idx], ...req.body };
+  db.products[idx] = { ...db.products[idx], ...parsed.data };
   writeDB(db);
 
   // Trigger alert if stock goes from 0 to > 0
@@ -4062,8 +4413,15 @@ app.put('/api/admin/orders/:id', requireAdmin, (req, res) => {
   const idx = db.orders.findIndex(o => String(o.id) === String(orderId) || Number(o.id) === Number(orderId));
   if (idx === -1) return res.status(404).json({ error: 'Order not found' });
 
+  const allowedUpdates = pickFields(req.body, ['status', 'courierName', 'trackingId', 'trackingNumber', 'paymentStatus', 'notes', 'adminNotes']);
+  for (const k of Object.keys(allowedUpdates)) {
+    allowedUpdates[k] = typeof allowedUpdates[k] === 'string'
+      ? allowedUpdates[k].trim().slice(0, k === 'notes' || k === 'adminNotes' ? 1000 : 120)
+      : String(allowedUpdates[k] || '').slice(0, 120);
+  }
+
   const oldStatus = db.orders[idx].status;
-  const newStatus = req.body.status;
+  const newStatus = allowedUpdates.status;
 
   // If cancelling an order, restore stock
   if (newStatus === 'cancelled' && oldStatus !== 'cancelled') {
@@ -4072,12 +4430,13 @@ app.put('/api/admin/orders/:id', requireAdmin, (req, res) => {
       const prodIdx = db.products.findIndex(p => String(p.id) === String(item.id) || Number(p.id) === Number(item.id) || (p.name && p.name.trim().toLowerCase() === String(item.name || '').trim().toLowerCase()));
       if (prodIdx !== -1) {
         const prod = db.products[prodIdx];
+        const qty = Math.max(1, parseInt(item.qty, 10) || 1);
         if (db.settings.trackStock !== false) {
           if (item.selectedVariant && prod.variants && prod.variants.length > 0) {
             const vIdx = prod.variants.findIndex(v => v.label === item.selectedVariant);
             if (vIdx !== -1) {
               const prevVariantStock = Number(prod.variants[vIdx].stock) || 0;
-              db.products[prodIdx].variants[vIdx].stock = prevVariantStock + item.qty;
+              db.products[prodIdx].variants[vIdx].stock = prevVariantStock + qty;
               
               if (prevVariantStock === 0 && db.products[prodIdx].variants[vIdx].stock > 0) {
                 notifyWishlistSubscribers(db.products[prodIdx]);
@@ -4085,7 +4444,7 @@ app.put('/api/admin/orders/:id', requireAdmin, (req, res) => {
             }
           } else if (prod.stock !== undefined) {
             const prevStock = Number(prod.stock) || 0;
-            db.products[prodIdx].stock = prevStock + item.qty;
+            db.products[prodIdx].stock = prevStock + qty;
             
             if (prevStock === 0 && db.products[prodIdx].stock > 0) {
               notifyWishlistSubscribers(db.products[prodIdx]);
@@ -4096,7 +4455,7 @@ app.put('/api/admin/orders/:id', requireAdmin, (req, res) => {
     }
   }
 
-  db.orders[idx] = { ...db.orders[idx], ...req.body };
+  db.orders[idx] = { ...db.orders[idx], ...allowedUpdates };
   writeDB(db);
   res.json(db.orders[idx]);
 });
@@ -4123,44 +4482,49 @@ app.get('/sitemap.xml', (req, res) => {
     const db = readDB();
     const products = db.products || [];
     const categories = db.categories || [];
-    
-    res.header('Content-Type', 'application/xml');
-    
+    const today = new Date().toISOString().split('T')[0];
+
+    res.header('Content-Type', 'application/xml; charset=utf-8');
+
     let xml = `<?xml version="1.0" encoding="UTF-8"?>\n`;
     xml += `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`;
-    
-    // Add home page
+
     xml += `  <url>\n`;
     xml += `    <loc>https://rkresinart.com/</loc>\n`;
+    xml += `    <lastmod>${today}</lastmod>\n`;
     xml += `    <changefreq>daily</changefreq>\n`;
     xml += `    <priority>1.0</priority>\n`;
     xml += `  </url>\n`;
-    
-    // Add static track page link
+
     xml += `  <url>\n`;
     xml += `    <loc>https://rkresinart.com/?page=track</loc>\n`;
+    xml += `    <lastmod>${today}</lastmod>\n`;
     xml += `    <changefreq>weekly</changefreq>\n`;
     xml += `    <priority>0.6</priority>\n`;
     xml += `  </url>\n`;
-    
-    // Add categories
+
+    const seenCats = new Set();
     categories.forEach(cat => {
+      if (!cat || !cat.name || seenCats.has(cat.name)) return;
+      seenCats.add(cat.name);
       xml += `  <url>\n`;
-      xml += `    <loc>https://rkresinart.com/?category=${encodeURIComponent(cat.name)}</loc>\n`;
+      xml += `    <loc>${escapeHtml(`https://rkresinart.com/?category=${encodeURIComponent(cat.name)}`)}</loc>\n`;
+      xml += `    <lastmod>${today}</lastmod>\n`;
       xml += `    <changefreq>weekly</changefreq>\n`;
       xml += `    <priority>0.8</priority>\n`;
       xml += `  </url>\n`;
     });
-    
-    // Add dynamic products
+
     products.forEach(p => {
+      if (!p || p.id === undefined) return;
       xml += `  <url>\n`;
-      xml += `    <loc>https://rkresinart.com/?product=${p.id}</loc>\n`;
+      xml += `    <loc>${escapeHtml(`https://rkresinart.com/?product=${encodeURIComponent(p.id)}`)}</loc>\n`;
+      xml += `    <lastmod>${today}</lastmod>\n`;
       xml += `    <changefreq>daily</changefreq>\n`;
       xml += `    <priority>0.9</priority>\n`;
       xml += `  </url>\n`;
     });
-    
+
     xml += `</urlset>`;
     res.send(xml);
   } catch (err) {
@@ -4174,9 +4538,111 @@ app.all('/api/*', (req, res) => {
   res.status(404).json({ error: `API endpoint '${req.method} ${req.path}' not found` });
 });
 
-// Serve index.html for all other frontend routes (SPA)
+const INDEX_HTML_PATH = path.join(__dirname, 'public', 'index.html');
+let cachedIndexHtml = { mtimeMs: 0, content: '' };
+
+function getIndexHtmlTemplate() {
+  const stat = fs.statSync(INDEX_HTML_PATH);
+  if (!cachedIndexHtml.content || cachedIndexHtml.mtimeMs !== stat.mtimeMs) {
+    cachedIndexHtml = {
+      mtimeMs: stat.mtimeMs,
+      content: fs.readFileSync(INDEX_HTML_PATH, 'utf8')
+    };
+  }
+  return cachedIndexHtml.content;
+}
+
+function buildSeoIndexHtml(req) {
+  let html = getIndexHtmlTemplate();
+  const baseUrl = 'https://rkresinart.com';
+  const rawProd = typeof req.query.product === 'string' ? req.query.product.trim() : '';
+  const rawCat = typeof req.query.category === 'string' ? req.query.category.trim().slice(0, 80) : '';
+  const rawSearch = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+
+  if (!rawProd && !rawCat && !rawSearch) {
+    return html;
+  }
+
+  let seoTitle = '';
+  let seoDesc = '';
+  let seoCanonical = `${baseUrl}/`;
+  let seoImage = `${baseUrl}/logo.png`;
+  let extraLdJson = null;
+  let robotsContent = '';
+
+  if (rawProd) {
+    const db = readDB();
+    const prod = (db.products || []).find(p => String(p.id) === String(rawProd));
+    if (prod) {
+      const price = Number(prod.price || (prod.variants && prod.variants[0] && prod.variants[0].price) || 0);
+      const rawImg = sanitizeSafeUrl(String(prod.imageUrl || (prod.images && prod.images[0]) || ''));
+      if (rawImg) {
+        seoImage = rawImg.startsWith('/') ? `${baseUrl}${rawImg}` : rawImg;
+      }
+      seoCanonical = `${baseUrl}/?product=${encodeURIComponent(prod.id)}`;
+      seoTitle = `${prod.name} — RK RESIN ART | RK Creation · RK Chhab by Rinku Patel`;
+      const descBase = prod.description ? String(prod.description).replace(/\s+/g, ' ').trim() : `Buy ${prod.name} (${prod.category || 'Resin Art Supplies'}) online`;
+      seoDesc = `${prod.name} at ₹${price} from RK RESIN ART (RK CREATION & RK CHHAB) by Rinku Patel / Rinkuben Moghariya. ${descBase}`.slice(0, 220);
+      extraLdJson = {
+        '@context': 'https://schema.org',
+        '@type': 'Product',
+        '@id': `${seoCanonical}#product`,
+        name: prod.name,
+        category: prod.category || 'Resin Art Supplies',
+        brand: { '@type': 'Brand', name: 'RK RESIN ART' },
+        image: seoImage,
+        description: seoDesc,
+        offers: {
+          '@type': 'Offer',
+          url: seoCanonical,
+          priceCurrency: 'INR',
+          price,
+          availability: Number(prod.stock) === 0 ? 'https://schema.org/OutOfStock' : 'https://schema.org/InStock',
+          seller: { '@type': 'Organization', name: 'RK RESIN ART · RK CREATION' }
+        }
+      };
+    }
+  } else if (rawCat) {
+    seoCanonical = `${baseUrl}/?category=${encodeURIComponent(rawCat)}`;
+    seoTitle = `${rawCat} — RK RESIN ART | RK Creation · RK Chhab by Rinku Patel (Rinkuben Moghariya)`;
+    seoDesc = `Shop ${rawCat} online from RK RESIN ART (RK CREATION & RK CHHAB) by Rinku Patel (Rinkuben Moghariya / Rinkuben Resin). Pan-India shipping from Surendranagar, Gujarat.`;
+  } else if (rawSearch) {
+    seoTitle = `Search "${rawSearch}" — RK RESIN ART | RK Creation · RK Chhab`;
+    seoDesc = `Browse results for ${rawSearch} at RK RESIN ART (RK CREATION & RK CHHAB) by Rinku Patel (Rinkuben Moghariya).`;
+    robotsContent = 'noindex, follow';
+  }
+
+  if (seoTitle) {
+    html = html
+      .replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtml(seoTitle)}</title>`)
+      .replace(/<link rel="canonical" href="[^"]*">/i, `<link rel="canonical" href="${escapeHtml(seoCanonical)}">`)
+      .replace(/<meta name="description" content="[^"]*">/i, `<meta name="description" content="${escapeHtml(seoDesc)}">`)
+      .replace(/<meta property="og:url" content="[^"]*">/i, `<meta property="og:url" content="${escapeHtml(seoCanonical)}">`)
+      .replace(/<meta property="og:title" content="[^"]*">/i, `<meta property="og:title" content="${escapeHtml(seoTitle)}">`)
+      .replace(/<meta property="og:description" content="[^"]*">/i, `<meta property="og:description" content="${escapeHtml(seoDesc)}">`)
+      .replace(/<meta property="og:image" content="[^"]*">/i, `<meta property="og:image" content="${escapeHtml(seoImage)}">`)
+      .replace(/<meta name="twitter:url" content="[^"]*">/i, `<meta name="twitter:url" content="${escapeHtml(seoCanonical)}">`)
+      .replace(/<meta name="twitter:title" content="[^"]*">/i, `<meta name="twitter:title" content="${escapeHtml(seoTitle)}">`)
+      .replace(/<meta name="twitter:description" content="[^"]*">/i, `<meta name="twitter:description" content="${escapeHtml(seoDesc)}">`)
+      .replace(/<meta name="twitter:image" content="[^"]*">/i, `<meta name="twitter:image" content="${escapeHtml(seoImage)}">`);
+  }
+  if (robotsContent) {
+    html = html.replace(/<meta name="robots" content="[^"]*">/i, `<meta name="robots" content="${escapeHtml(robotsContent)}">`);
+  }
+  if (extraLdJson) {
+    const safeJson = JSON.stringify(extraLdJson).replace(/</g, '\\u003c');
+    html = html.replace('</head>', `  <script type="application/ld+json" id="ssr-product-ld">${safeJson}</script>\n</head>`);
+  }
+  return html;
+}
+
+// Serve index.html for all other frontend routes (SPA with dynamic SEO metadata)
 app.get('*', (req, res) => {
-  res.sendFile(path.join(__dirname, 'public', 'index.html'));
+  try {
+    res.type('html').send(buildSeoIndexHtml(req));
+  } catch (err) {
+    res.sendFile(INDEX_HTML_PATH);
+  }
 });
 
 // Global Express error handler (Catches JSON parse errors, Multer errors, etc.)
@@ -4188,7 +4654,10 @@ app.use((err, req, res, next) => {
     return res.status(400).json({ error: `File upload error: ${err.message}` });
   }
   console.error('💥 Uncaught server error:', err);
-  res.status(err.status || 500).json({ error: err.message || 'Internal Server Error' });
+  const status = err.status || 500;
+  const isProd = process.env.NODE_ENV === 'production' || Boolean(process.env.RENDER);
+  const safeMsg = (isProd && status >= 500) ? 'Internal Server Error' : (err.message || 'Internal Server Error');
+  res.status(status).json({ error: safeMsg });
 });
 
 function validateEnvironment() {
@@ -4199,9 +4668,8 @@ function validateEnvironment() {
     process.exit(1);
   }
 
-  const defaultJwt = 'rk-resin-art-secret-2024';
-  if ((process.env.NODE_ENV === 'production' || process.env.RENDER) && (!process.env.JWT_SECRET || process.env.JWT_SECRET === defaultJwt)) {
-    console.warn('⚠️ SECURITY WARNING: Using the default insecure JWT_SECRET in production/Render. Please configure a custom JWT_SECRET.');
+  if ((process.env.NODE_ENV === 'production' || process.env.RENDER) && (!process.env.JWT_SECRET || process.env.JWT_SECRET === 'rk-resin-art-secret-2024' || process.env.JWT_SECRET.length < 16)) {
+    console.warn('⚠️ SECURITY WARNING: JWT_SECRET environment variable is missing or weak; set a strong 32+ char JWT_SECRET in production.');
   }
 
   const smtpFields = ['SMTP_HOST', 'SMTP_USER', 'SMTP_PASS'];
@@ -4233,6 +4701,8 @@ async function startServer() {
   try {
     // Sync database from Firebase Realtime Database before server starts
     await initPersistentDatabase();
+    resetCachedJwtSecret();
+    getJwtSecret();
   } catch (err) {
     console.error("💥 Server failed to start due to database synchronization error:", err.message);
     process.exit(1);
